@@ -12,7 +12,7 @@ from rapidfuzz import fuzz
 from rate_my_books.text import normalize
 
 SEARCH_URL = 'https://openlibrary.org/search.json'
-FIELDS = 'title,author_name,subject,ratings_average,ratings_count'
+FIELDS = 'key,title,author_name,subject,ratings_average,ratings_count'
 _JUNK_SUBJECT_PREFIXES = (
     'nyt:',
     'open_syllabus',
@@ -34,6 +34,11 @@ class OpenLibraryBook:
     subjects: list[str]
     rating: float | None
     rating_count: int | None
+    work_key: str | None = None  # e.g. /works/OL45883W, shared by all editions and translations
+
+
+class OpenLibraryError(Exception):
+    """An Open Library request failed (as opposed to finding nothing)."""
 
 
 def _clean_subjects(subjects: list[str]) -> list[str]:
@@ -50,7 +55,7 @@ def _clean_subjects(subjects: list[str]) -> list[str]:
     return sorted(cleaned)
 
 
-def _search(params: dict[str, Any]) -> list[OpenLibraryBook]:
+def _fetch(params: dict[str, Any]) -> list[OpenLibraryBook]:
     try:
         r = requests.get(
             SEARCH_URL,
@@ -61,8 +66,7 @@ def _search(params: dict[str, Any]) -> list[OpenLibraryBook]:
         r.raise_for_status()
         docs = r.json().get('docs', [])
     except (requests.RequestException, ValueError) as e:
-        logging.error(f'Open Library request failed: {e}')
-        return []
+        raise OpenLibraryError(f'Open Library request failed: {e}') from e
     return [
         OpenLibraryBook(
             title=d['title'],
@@ -70,10 +74,28 @@ def _search(params: dict[str, Any]) -> list[OpenLibraryBook]:
             subjects=_clean_subjects(d.get('subject', [])),
             rating=d.get('ratings_average'),
             rating_count=d.get('ratings_count'),
+            work_key=d.get('key'),
         )
         for d in docs
         if d.get('title')
     ]
+
+
+def _search(params: dict[str, Any]) -> list[OpenLibraryBook]:
+    """Like `_fetch`, but a failed request counts as no results."""
+    try:
+        return _fetch(params)
+    except OpenLibraryError as e:
+        logging.error(e)
+        return []
+
+
+def _best_title_match(title: str, found: list[OpenLibraryBook], min_score: int = 80) -> OpenLibraryBook | None:
+    wanted = normalize(title)
+    scored = [(fuzz.ratio(wanted, normalize(b.title)), b) for b in found]
+    scored = [(s, b) for s, b in scored if s >= min_score]
+    # among equally good title matches, prefer the one with the most subjects
+    return max(scored, key=lambda sb: (sb[0], len(sb[1].subjects)))[1] if scored else None
 
 
 def _author_subjects(title: str, author: str, max_subjects: int = 8) -> OpenLibraryBook | None:
@@ -97,17 +119,28 @@ def find_book(title: str, author: str | None = None) -> OpenLibraryBook | None:
     params: dict[str, Any] = {'title': title, 'limit': 5}
     if author:
         params['author'] = author
-    wanted = normalize(title)
-    scored = [(fuzz.ratio(wanted, normalize(b.title)), b) for b in _search(params)]
-    scored = [(s, b) for s, b in scored if s >= 80]
-    # among equally good title matches, prefer the one with the most subjects
-    best = max(scored, key=lambda sb: (sb[0], len(sb[1].subjects)))[1] if scored else None
+    best = _best_title_match(title, _search(params))
     if best is not None and best.subjects:
         return best
     fallback = _author_subjects(title, author) if author else None
     if best is not None and fallback is not None:
         return replace(best, subjects=fallback.subjects)
     return best or fallback
+
+
+def find_work(title: str, author: str | None = None, isbn: str | None = None) -> OpenLibraryBook | None:
+    """The Open Library work of a book: by ISBN when known (exact), else the best title match.
+
+    Raises OpenLibraryError when a request fails, so the lookup can be retried later.
+    """
+    if isbn:
+        by_isbn = _fetch({'isbn': isbn, 'limit': 1})
+        if by_isbn:
+            return by_isbn[0]
+    params: dict[str, Any] = {'title': title, 'limit': 5}
+    if author:
+        params['author'] = author
+    return _best_title_match(title, _fetch(params))
 
 
 def books_for_subject(subject: str, limit: int = 30) -> list[OpenLibraryBook]:

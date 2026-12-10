@@ -1,7 +1,8 @@
 import pytest
+import requests
 
 from rate_my_books import openlibrary
-from rate_my_books.openlibrary import OpenLibraryBook, find_book
+from rate_my_books.openlibrary import OpenLibraryBook, OpenLibraryError, find_book, find_work
 
 
 def ol(title: str, author: str, subjects: list[str]) -> OpenLibraryBook:
@@ -53,3 +54,39 @@ def test_find_book_falls_back_to_authors_common_subjects(monkeypatch: pytest.Mon
 def test_find_book_without_author_and_no_match_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(openlibrary, '_search', lambda params: [])
     assert find_book('Nothing') is None
+
+
+def test_find_work_prefers_the_isbn(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, object]] = []
+
+    def fetch(params: dict[str, object]) -> list[OpenLibraryBook]:
+        seen.append(params)
+        return [OpenLibraryBook('Dune', 'Frank Herbert', [], 4.2, 10, '/works/OL893415W')]
+
+    monkeypatch.setattr(openlibrary, '_fetch', fetch)
+    found = find_work('Duna', 'Frank Herbert', '9780441013593')
+    assert found is not None
+    assert found.work_key == '/works/OL893415W'
+    assert seen == [{'isbn': '9780441013593', 'limit': 1}]
+
+
+def test_find_work_falls_back_to_the_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fetch(params: dict[str, object]) -> list[OpenLibraryBook]:
+        if 'isbn' in params:
+            return []
+        return [OpenLibraryBook('Dune', 'Frank Herbert', [], 4.2, 10, '/works/OL893415W')]
+
+    monkeypatch.setattr(openlibrary, '_fetch', fetch)
+    found = find_work('Dune', 'Frank Herbert', '9780441013593')
+    assert found is not None
+    assert found.work_key == '/works/OL893415W'
+
+
+def test_find_work_raises_when_the_request_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def down(*args: object, **kwargs: object) -> None:
+        raise requests.ConnectionError('down')
+
+    monkeypatch.setattr('rate_my_books.openlibrary.requests.get', down)
+    with pytest.raises(OpenLibraryError):
+        find_work('Dune')
+    assert openlibrary._search({'q': 'x'}) == []  # the lenient search used for subjects still swallows it

@@ -1,6 +1,7 @@
 """Rate a Dropbox library and get book recommendations from an Obsidian read-list.
 
 rate-my-books rate --path /books --ratings ratings.json   # needs ACCESS_TOKEN (Dropbox)
+rate-my-books rate --local-path ~/Books                   # a local folder, alone or with --path
 rate-my-books view --ratings ratings.json                 # library ranked by Goodreads rating
 rate-my-books taste                                       # best fits for your overall taste
 rate-my-books next                                        # builds on what you read recently
@@ -16,10 +17,11 @@ from pathlib import Path
 
 from rate_my_books.importer import import_books, list_books
 from rate_my_books.model import Mode, Params, Pick
-from rate_my_books.rating import load_ratings, rate_library, save_ratings
+from rate_my_books.rating import ALL_SOURCES, GOOGLEBOOKS, load_ratings, rate_library, save_ratings
 from rate_my_books.readlist import add_entry
 from rate_my_books.service import recommend_books
 from rate_my_books.settings import Settings, SettingsError
+from rate_my_books.state import DEFAULT_STATE_PATH, StateError
 from rate_my_books.viewer import adjusted_rating, ranked
 
 
@@ -35,6 +37,14 @@ def _print_picks(heading: str, picks: list[Pick]) -> None:
             print(f'      {"; ".join(pick.reasons)}')
 
 
+def _sources(raw: str) -> tuple[str, ...]:
+    names = tuple(dict.fromkeys(n.strip().lower() for n in raw.split(',') if n.strip()))
+    unknown = [n for n in names if n not in ALL_SOURCES]
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(f'choose from {", ".join(ALL_SOURCES)}')
+    return names
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='rate-my-books', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -42,15 +52,29 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--env-file',
         type=Path,
-        help='read ACCESS_TOKEN and READLIST_DIR from this file (default: .env if present); '
+        help='read ACCESS_TOKEN, GOOGLE_BOOKS_API_KEY and READLIST_DIR from this file (default: .env if present); '
         'values like op://vault/item/field are read from 1Password',
     )
     sub = parser.add_subparsers(dest='command', required=True)
 
-    rate = sub.add_parser('rate', help='look up Goodreads ratings for the books in a Dropbox folder')
-    rate.add_argument('--path', required=True, help='Dropbox folder with the books')
+    rate = sub.add_parser('rate', help='look up ratings for the books in a Dropbox and/or local folder')
+    rate.add_argument('--path', help='Dropbox folder with the books')
+    rate.add_argument('--local-path', type=Path, help='local folder with the books')
     rate.add_argument('--ratings', type=Path, default=Path('ratings.json'), help='where to store the ratings')
-    rate.add_argument('--limit', type=int, help='only rate this many books')
+    rate.add_argument('--limit', type=int, help='only rate this many of the not yet rated books')
+    rate.add_argument(
+        '--state',
+        type=Path,
+        default=DEFAULT_STATE_PATH,
+        help='SQLite file with per-book progress; books rated in an earlier run are skipped',
+    )
+    rate.add_argument(
+        '--sources',
+        type=_sources,
+        default=ALL_SOURCES,
+        help=f'comma-separated rating sources (default: {",".join(ALL_SOURCES)}); openlibrary also finds copies of '
+        'one book filed under different names, googlebooks needs GOOGLE_BOOKS_API_KEY',
+    )
 
     view = sub.add_parser('view', help='print the rated library, best first')
     view.add_argument('--ratings', type=Path, default=Path('ratings.json'))
@@ -108,11 +132,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _run(args: argparse.Namespace, settings: Settings) -> int:
     if args.command == 'rate':
-        token = settings.get('ACCESS_TOKEN')
-        if not token:
-            print('No ACCESS_TOKEN specified: set it in the environment or .env', file=sys.stderr)
+        if args.path is None and args.local_path is None:
+            print('Pass --path (Dropbox folder) and/or --local-path (local folder)', file=sys.stderr)
             return 1
-        books = rate_library(token, args.path, args.limit)
+        local_path = args.local_path.expanduser() if args.local_path else None
+        if local_path is not None and not local_path.is_dir():
+            print(f'Local folder does not exist: {local_path}', file=sys.stderr)
+            return 1
+        token = None
+        if args.path is not None:
+            token = settings.get('ACCESS_TOKEN')
+            if not token:
+                print('No ACCESS_TOKEN specified: set it in the environment or .env', file=sys.stderr)
+                return 1
+        try:
+            google_key = settings.get('GOOGLE_BOOKS_API_KEY') if GOOGLEBOOKS in args.sources else None
+            books = rate_library(token, args.path, local_path, args.state, args.limit, args.sources, google_key)
+        except StateError as e:
+            print(e, file=sys.stderr)
+            return 1
         save_ratings(books, args.ratings)
         print(f'Stored {len(books)} ratings at {args.ratings}')
         return 0

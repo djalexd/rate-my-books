@@ -1,6 +1,6 @@
 # AGENTS.md
 
-rate-my-books rates the books in a Dropbox folder (via Goodreads) and recommends what to read next from an
+rate-my-books rates the books in a Dropbox and/or local folder (Goodreads, Open Library, Google Books) and recommends what to read next from an
 Obsidian read-list. See `README.md` for usage.
 
 ## Layout
@@ -26,9 +26,9 @@ Run all of them before finishing a change.
 ## Guardrails
 - Flink and Kafka were removed on purpose; do not reintroduce them.
 - Do not commit `ratings.json` or `.cache/` (generated).
-- Never ask for, print or store the Dropbox token (`ACCESS_TOKEN`); the user exports it or puts it in `.env`.
+- Never ask for, print or store the Dropbox token (`ACCESS_TOKEN`) or `GOOGLE_BOOKS_API_KEY`; the user exports it or puts it in `.env`.
   Never `cat`/read `.env` or print a value resolved from 1Password (`op://`).
-- `rate` calls Dropbox and Goodreads, and `add` and `import` write notes into the user's Obsidian vault
+- `rate` calls Dropbox, Goodreads, Open Library and Google Books, and `add` and `import` write notes into the user's Obsidian vault
   (`READLIST_DIR`). Confirm with the user before running them (`import --dry-run` writes nothing).
 
 ## Skills
