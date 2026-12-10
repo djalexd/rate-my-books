@@ -4,6 +4,7 @@ books you have read.
 
 ## setup
 Uses [uv](https://docs.astral.sh/uv/) and Python 3.12+ (`uv python install 3.12` if you do not have it).
+`.python-version` pins 3.12, because a newer Python may lack prebuilt wheels (pyyaml) and need a C compiler.
 
 ```
 uv sync
