@@ -20,16 +20,55 @@ def test_modules_import_without_side_effects(module: str) -> None:
 
 
 def test_ratings_round_trip(tmp_path: Path) -> None:
-    books = [RatedBook('Dune - Herbert', '/books/dune.mobi', 4.3, 1000), RatedBook('Nope - X', '/books/n.mobi', 0.0, 0)]
+    books = [
+        RatedBook('Dune - Herbert', '/books/dune.mobi', 4.3, 1000, 'goodreads'),
+        RatedBook('Nope - X', '/books/n.mobi', 0.0, 0),
+    ]
     save_ratings(books, tmp_path / 'r.json')
     assert load_ratings(tmp_path / 'r.json') == books
 
 
-def test_ranked_drops_unrated_and_prefers_popular() -> None:
-    obscure = RatedBook('obscure', 'p', 4.5, 10)
-    popular = RatedBook('popular', 'p', 4.4, 1_000_000)
+def test_ratings_without_a_source_still_load(tmp_path: Path) -> None:
+    (tmp_path / 'r.json').write_text('[{"name": "Dune", "path": "p", "rating": 4.3, "ratings_count": 10}]')
+    assert load_ratings(tmp_path / 'r.json') == [RatedBook('Dune', 'p', 4.3, 10)]
+
+
+def test_ranked_drops_unrated_and_shrinks_thin_ratings() -> None:
+    thin = RatedBook('thin', 'p', 4.8, 12)
+    solid = RatedBook('solid', 'p', 4.3, 50_000)
     unrated = RatedBook('unrated', 'p', 0.0, 0)
-    assert ranked([obscure, unrated, popular]) == [popular, obscure]
+    assert [r.book for r in ranked([thin, unrated, solid], prior_mean=3.9)] == [solid, thin]
+
+
+def test_popularity_no_longer_beats_a_better_rating() -> None:
+    # was 3.94 vs 3.79 with 0.7 * rating + 0.3 * log10(count)
+    coelho = RatedBook('Al cincilea munte - Paulo Coelho', 'p', 3.63, 47_265)
+    ojog = RatedBook('Al cincilea as - Rodica Ojog-Brasoveanu', 'p', 4.18, 731)
+    result = ranked([coelho, ojog], prior_mean=3.9)
+    assert [r.book for r in result] == [ojog, coelho]
+    assert [round(r.score, 2) for r in result] == [4.15, 3.63]
+
+
+def test_scores_stay_on_the_rating_scale() -> None:
+    books = [RatedBook('a', 'p', 5.0, 10_000_000), RatedBook('b', 'p', 1.0, 3)]
+    assert all(1.0 <= r.score <= 5.0 for r in ranked(books))
+
+
+def test_prior_weight_controls_the_pull_toward_the_mean() -> None:
+    thin = RatedBook('thin', 'p', 4.8, 12)
+    solid = RatedBook('solid', 'p', 4.3, 50_000)
+    assert ranked([thin, solid], prior_weight=1, prior_mean=3.9)[0].book == thin
+
+
+def test_view_prints_score_rating_count_and_source(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    save_ratings(
+        [RatedBook('Dune - Herbert', 'p', 4.27, 1_500_000, 'goodreads'), RatedBook('Old', 'p', 3.0, 0)],
+        Path('ratings.json'),
+    )
+    assert cli.main(['view']) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == '  1. 4.27  Dune - Herbert  (4.27 from 1500000, goodreads)'
+    assert lines[1].startswith('  2. ')
 
 
 def test_add_writes_a_note_and_is_idempotent(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
