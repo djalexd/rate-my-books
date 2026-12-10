@@ -80,7 +80,13 @@ def test_rate_reads_token_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_pat
     seen: dict[str, str] = {}
 
     def fake_rate(
-        token: str | None, path: str | None, local: Path | None, state: Path, limit: int | None, identify: bool
+        token: str | None,
+        path: str | None,
+        local: Path | None,
+        state: Path,
+        limit: int | None,
+        sources: tuple[str, ...],
+        google_key: str | None,
     ) -> list[RatedBook]:
         seen['token'] = str(token)
         seen['state'] = str(state)
@@ -98,15 +104,48 @@ def test_rate_local_folder_needs_no_token(monkeypatch: pytest.MonkeyPatch, tmp_p
     seen: dict[str, object] = {}
 
     def fake_rate(
-        token: str | None, path: str | None, local: Path | None, state: Path, limit: int | None, identify: bool
+        token: str | None,
+        path: str | None,
+        local: Path | None,
+        state: Path,
+        limit: int | None,
+        sources: tuple[str, ...],
+        google_key: str | None,
     ) -> list[RatedBook]:
-        seen.update(token=token, path=path, local=local, identify=identify)
+        seen.update(token=token, path=path, local=local, sources=sources, google_key=google_key)
         return [RatedBook('Dune - Frank Herbert', str(local), 4.3, 100)]
 
     monkeypatch.setattr(cli, 'rate_library', fake_rate)
-    assert cli.main(['rate', '--local-path', 'books', '--no-identify']) == 0
-    assert seen == {'token': None, 'path': None, 'local': Path('books'), 'identify': False}
+    assert cli.main(['rate', '--local-path', 'books', '--sources', 'goodreads, openlibrary']) == 0
+    assert seen == {
+        'token': None,
+        'path': None,
+        'local': Path('books'),
+        'sources': ('goodreads', 'openlibrary'),
+        'google_key': None,  # not read: googlebooks is not among the sources
+    }
     assert len(load_ratings(Path('ratings.json'))) == 1
+
+
+def test_rate_reads_the_google_books_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv('GOOGLE_BOOKS_API_KEY', raising=False)
+    (tmp_path / '.env').write_text('GOOGLE_BOOKS_API_KEY=from-file\n')
+    (tmp_path / 'books').mkdir()
+    seen: dict[str, object] = {}
+
+    def fake_rate(*args: object) -> list[RatedBook]:
+        seen['sources'], seen['google_key'] = args[5], args[6]
+        return []
+
+    monkeypatch.setattr(cli, 'rate_library', fake_rate)
+    assert cli.main(['rate', '--local-path', 'books']) == 0
+    assert seen == {'sources': ('openlibrary', 'goodreads', 'googlebooks'), 'google_key': 'from-file'}
+
+
+def test_rate_rejects_unknown_sources(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(['rate', '--local-path', '.', '--sources', 'amazon'])
+    assert 'choose from' in capsys.readouterr().err
 
 
 def test_rate_needs_a_folder(capsys: pytest.CaptureFixture[str]) -> None:

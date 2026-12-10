@@ -1,6 +1,7 @@
 """Resumable library state in a SQLite file: books, their identifiers, and where their files are.
 
-A *book* carries the rating and the `rating_extracted` timestamp. Its files are *locations* (a Dropbox path or a
+A *book* carries the rating and the `rating_extracted` timestamp; each rating source's answer is kept in *ratings*
+and the book takes the one with the most ratings. Its files are *locations* (a Dropbox path or a
 local path), so a book that is both in Dropbox and on disk is rated once. A new file is matched to a known book by
 ISBN, then by normalized title and author, then by a close title (same numbers, compatible author). Open Library
 work ids are recorded as *identifiers*; two books that turn out to share one are merged.
@@ -19,22 +20,45 @@ from rapidfuzz import fuzz, process
 from rate_my_books.text import normalize
 
 DEFAULT_STATE_PATH = Path('.cache/state.sqlite')
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 TITLE_MATCH = 90  # fuzz.ratio of normalized titles
 AUTHOR_MATCH = 85  # fuzz.token_sort_ratio of normalized authors ("Brown Dan" == "Dan Brown")
 
 ISBN = 'isbn'
 OL_WORK = 'ol_work'
 
-_SCHEMA = """
+_RATINGS_SCHEMA = """
+CREATE TABLE ratings (
+    book_id       INTEGER NOT NULL REFERENCES books (id),
+    source        TEXT NOT NULL,
+    rating        REAL,                     -- NULL: the source does not know the book
+    ratings_count INTEGER,
+    extracted_at  TEXT NOT NULL,
+    PRIMARY KEY (book_id, source)
+);
+"""
+
+# v2 -> v3: per-source ratings. v2 ratings came from scraping the Goodreads search page, which Goodreads now
+# answers with a bot challenge, so they are dropped and looked up again; files and identifiers are kept.
+_UPGRADE_FROM_2 = (
+    _RATINGS_SCHEMA
+    + """
+ALTER TABLE books ADD COLUMN rating_source TEXT;
+UPDATE books SET rating = NULL, ratings_count = NULL, rating_extracted = NULL;
+"""
+)
+
+_SCHEMA = (
+    """
 CREATE TABLE books (
     id               INTEGER PRIMARY KEY,
     title            TEXT NOT NULL,
     author           TEXT,
     match_key        TEXT NOT NULL UNIQUE,  -- normalized "title|author"
-    rating           REAL,                  -- 0 = not found on Goodreads
+    rating           REAL,                  -- the chosen source's rating; 0 = no source found the book
     ratings_count    INTEGER,
-    rating_extracted TEXT,                  -- ISO timestamp; NULL until the rating was looked up
+    rating_source    TEXT,                  -- 'openlibrary', 'goodreads', 'googlebooks'
+    rating_extracted TEXT,                  -- ISO timestamp; NULL until every source answered
     identified_at    TEXT,                  -- ISO timestamp; NULL until Open Library was asked for the work
     last_attempt     TEXT                   -- ISO timestamp of the last lookup, successful or not
 );
@@ -56,6 +80,8 @@ CREATE TABLE locations (
 CREATE INDEX locations_book ON locations (book_id);
 CREATE INDEX identifiers_book ON identifiers (book_id);
 """
+    + _RATINGS_SCHEMA
+)
 
 
 class StateError(Exception):
@@ -80,16 +106,28 @@ class PendingBook:
     isbn: str | None
     needs_identity: bool
     needs_rating: bool
+    answered: frozenset[str] = frozenset()  # sources that already gave their rating (or said they have none)
 
 
 @dataclass(frozen=True)
 class RatedEntry:
+    book_id: int
     title: str
     author: str | None
     path: str  # one of the book's files
     rating: float
     ratings_count: int
+    rating_source: str | None
     rating_extracted: datetime
+
+
+@dataclass(frozen=True)
+class Chosen:
+    """The rating a book ended up with; `source` None and rating 0 when no source knew it."""
+
+    source: str | None
+    rating: float
+    ratings_count: int
 
 
 @dataclass(frozen=True)
@@ -125,6 +163,10 @@ class LibraryStore:
                 if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'books'").fetchone():
                     raise StateError(f'{path} was written by an older version; delete it to start over')
                 connection.executescript(_SCHEMA + f'PRAGMA user_version = {SCHEMA_VERSION};')
+            elif version == 2:
+                connection.executescript(
+                    'BEGIN;' + _UPGRADE_FROM_2 + f'PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;'
+                )
             elif version != SCHEMA_VERSION:
                 raise StateError(f'{path} has schema version {version}, expected {SCHEMA_VERSION}')
             yield cls(connection)
@@ -239,8 +281,20 @@ class LibraryStore:
             'AND EXISTS (SELECT 1 FROM locations l WHERE l.book_id = b.id) ORDER BY b.id'
         )
         return [
-            PendingBook(int(r[0]), r[1], r[2], r[5], needs_identity=bool(r[3]), needs_rating=bool(r[4])) for r in rows
+            PendingBook(
+                int(r[0]),
+                r[1],
+                r[2],
+                r[5],
+                needs_identity=bool(r[3]),
+                needs_rating=bool(r[4]),
+                answered=self.answered(int(r[0])),
+            )
+            for r in rows
         ]
+
+    def answered(self, book_id: int) -> frozenset[str]:
+        return frozenset(row[0] for row in self._db.execute('SELECT source FROM ratings WHERE book_id = ?', (book_id,)))
 
     def count_books(self) -> int:
         row = self._db.execute('SELECT COUNT(DISTINCT book_id) FROM locations').fetchone()
@@ -281,16 +335,43 @@ class LibraryStore:
         # both books are identified by now (they share a work id), so only files and identifiers move over
         self._db.execute('UPDATE locations SET book_id = ? WHERE book_id = ?', (keep, drop))
         self._db.execute('UPDATE identifiers SET book_id = ? WHERE book_id = ?', (keep, drop))
+        self._db.execute('UPDATE OR IGNORE ratings SET book_id = ? WHERE book_id = ?', (keep, drop))
+        self._db.execute('DELETE FROM ratings WHERE book_id = ?', (drop,))  # sources both books had
         self._db.execute('DELETE FROM books WHERE id = ?', (drop,))
         return keep
 
-    def record_rating(self, book_id: int, rating: float, ratings_count: int, at: datetime) -> None:
+    def record_source_rating(
+        self, book_id: int, source: str, rating: float | None, ratings_count: int | None, at: datetime
+    ) -> None:
+        """One source's answer for the book; `rating` None means the source does not know it."""
+        self._db.execute(
+            'INSERT OR REPLACE INTO ratings (book_id, source, rating, ratings_count, extracted_at) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (book_id, source, rating, ratings_count, _stamp(at)),
+        )
+        self._db.execute('UPDATE books SET last_attempt = ? WHERE id = ?', (_stamp(at), book_id))
+        self._db.commit()
+
+    def finish_rating(self, book_id: int, at: datetime, preference: Sequence[str] = ()) -> 'Chosen':
+        """Every source answered: the book takes the rating with the most ratings (ties go to the source listed
+        first in `preference`), or 0 when none found it, and gets its `rating_extracted` timestamp."""
+        order = {source: i for i, source in enumerate(preference)}
+        found = [
+            (r[0], float(r[1]), int(r[2] or 0))
+            for r in self._db.execute(
+                'SELECT source, rating, ratings_count FROM ratings WHERE book_id = ? AND rating IS NOT NULL', (book_id,)
+            )
+        ]
+        best = min(found, key=lambda f: (-f[2], order.get(f[0], len(order))), default=None)
+        source, rating, count = best if best else (None, 0.0, 0)
         stamp = _stamp(at)
         self._db.execute(
-            'UPDATE books SET rating = ?, ratings_count = ?, rating_extracted = ?, last_attempt = ? WHERE id = ?',
-            (rating, ratings_count, stamp, stamp, book_id),
+            'UPDATE books SET rating = ?, ratings_count = ?, rating_source = ?, rating_extracted = ?, last_attempt = ? '
+            'WHERE id = ?',
+            (rating, count, source, stamp, stamp, book_id),
         )
         self._db.commit()
+        return Chosen(source, rating, count)
 
     def record_failure(self, book_id: int, at: datetime) -> None:
         self._db.execute('UPDATE books SET last_attempt = ? WHERE id = ?', (_stamp(at), book_id))
@@ -299,11 +380,11 @@ class LibraryStore:
     def rated(self) -> list[RatedEntry]:
         """Books with a `rating_extracted` timestamp and at least one file, oldest first."""
         rows = self._db.execute(
-            'SELECT b.title, b.author, MIN(l.path), b.rating, b.ratings_count, b.rating_extracted '
-            'FROM books b JOIN locations l ON l.book_id = b.id '
+            'SELECT b.id, b.title, b.author, MIN(l.path), b.rating, b.ratings_count, b.rating_source, '
+            'b.rating_extracted FROM books b JOIN locations l ON l.book_id = b.id '
             'WHERE b.rating_extracted IS NOT NULL GROUP BY b.id ORDER BY b.id'
         )
-        return [RatedEntry(r[0], r[1], r[2], r[3], r[4], datetime.fromisoformat(r[5])) for r in rows]
+        return [RatedEntry(int(r[0]), r[1], r[2], r[3], r[4], r[5], r[6], datetime.fromisoformat(r[7])) for r in rows]
 
     def identifiers(self, book_id: int) -> dict[str, str]:
         rows = self._db.execute(

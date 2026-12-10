@@ -1,5 +1,5 @@
 # rate-my-books
-Rates the books in a Dropbox folder (via Goodreads) and recommends what to read next, based on the
+Rates the books in a Dropbox and/or local folder (Goodreads, Open Library, Google Books) and recommends what to read next, based on the
 books you have read.
 
 ## setup
@@ -32,7 +32,7 @@ uv run rate-my-books rate --path /Books --local-path ~/Books  # both in one run
 ```
 
 Goes over the book files (`.mobi`, `.epub`, `.azw3`, `.pdf`) directly in the Dropbox and/or local folder, looks up
-each book's Goodreads average rating and rating count, and stores them in `ratings.json` (`rating` 0 = not found).
+each book's average rating and rating count, and stores them in `ratings.json` (`rating` 0 = no source found it).
 The file is generated and not committed, so run this before `view`, `taste` or `next`.
 `uv run rate-my-books view --ratings ratings.json` prints them ranked.
 
@@ -44,12 +44,21 @@ State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organiz
   from a listed folder are forgotten; the book keeps its rating.
 - **Identifiers.** The ISBN embedded in local `.epub`, `.mobi` and `.azw3` files is read once per file (Dropbox
   files would have to be downloaded, so they are not). Each book is also looked up on Open Library for its *work*
-  id, which all editions and translations share; two books that turn out to be the same work are merged (`--no-identify`
-  skips this lookup).
-- **Ratings.** Goodreads is searched by ISBN when one is known (an exact edition), then by title and author.
-- **Resumable.** A book gets a `rating_extracted` timestamp once its rating was looked up, and books that have one
-  are skipped on the next run. A failed request (network error, Goodreads or Open Library throttling) leaves that step
-  pending for the next run, and the run stops after 5 failures in a row. Progress is saved per book, so Ctrl+C keeps
+  id, which all editions and translations share; two books that turn out to be the same work are merged.
+- **Ratings.** Three sources, chosen with `--sources` (default `openlibrary,goodreads,googlebooks`):
+  - `openlibrary`: the rating comes with the work lookup above, at no extra request; rating counts are small.
+  - `goodreads`: the JSON autocomplete endpoint behind the site's search box (Goodreads has had no API since 2020,
+    and its search and book pages answer scripts with a bot challenge). Unofficial, so it may stop working.
+  - `googlebooks`: needs `GOOGLE_BOOKS_API_KEY` (a free key from the Google Cloud console, Books API), in the
+    environment or `.env`; the keyless quota is shared by everyone and usually used up. Left out without a key.
+
+  Each source is searched by ISBN when one is known (an exact edition), then by title and author; a hit only counts
+  when its title (and author, when both are known) matches, so a missed book is preferred over a wrong rating.
+  Every source's answer is stored, and the book takes the rating with the most ratings.
+- **Resumable.** A book gets a `rating_extracted` timestamp once every source answered (found or not), and books
+  that have one are skipped on the next run. A failed request (network error, throttling, a bot challenge) leaves that
+  source pending for the book, so the next run only asks the sources that failed. A source that fails 5 times in a
+  row is left out for the rest of the run, and the run stops when all of them are. Progress is saved per book, so Ctrl+C keeps
   what was done. `ratings.json` only lists books with a timestamp. `--limit N` handles at most N pending books, so
   `rate --limit 50` can be run repeatedly.
 

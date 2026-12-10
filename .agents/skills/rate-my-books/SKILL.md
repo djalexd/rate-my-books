@@ -10,7 +10,7 @@ Run everything with `uv run rate-my-books <command>` from the repo root. If the 
 
 | Command | Use it to | Needs |
 |---|---|---|
-| `rate --path <dropbox_path>` and/or `--local-path <dir>` | Look up Goodreads ratings for the library, store them in `ratings.json` | `ACCESS_TOKEN` (Dropbox only); network, slow but resumable (rerun to continue) |
+| `rate --path <dropbox_path>` and/or `--local-path <dir>` | Look up ratings (Goodreads, Open Library, Google Books) for the library, store them in `ratings.json` | `ACCESS_TOKEN` (Dropbox only); network, slow but resumable (rerun to continue) |
 | `view` | Print the rated library, best first | `ratings.json` |
 | `taste` | Recommend by overall taste (long-term) | `READLIST_DIR`, `ratings.json` |
 | `next` | Recommend based on recent reads (older reads decay, prefers adjacent books) | `READLIST_DIR`, `ratings.json` |
@@ -22,8 +22,9 @@ Run everything with `uv run rate-my-books <command>` from the repo root. If the 
 committed, so if it is missing run `rate` first.
 
 ## Rules
-- `rate`, `add` and `import` have side effects (Dropbox and Goodreads requests; new notes in the user's vault). Confirm
-  before running them (`import --dry-run` first), and never ask for or print `ACCESS_TOKEN`.
+- `rate`, `add` and `import` have side effects (Dropbox, Goodreads, Open Library and Google Books requests; new
+  notes in the user's vault). Confirm before running them (`import --dry-run` first), and never ask for or print
+  `ACCESS_TOKEN` or `GOOGLE_BOOKS_API_KEY`.
 - Settings come from the environment or `.env` (`--env-file PATH` goes before the command). Never read `.env` or print
   values resolved from 1Password (`op://`); an `op` error is the user's to fix (sign in, install the CLI).
 - If `READLIST_DIR` is unset, ask the user for the path; do not guess.
