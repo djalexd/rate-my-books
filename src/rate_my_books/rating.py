@@ -50,6 +50,7 @@ class RatedBook:
     path: str
     rating: float
     ratings_count: int
+    source: str | None = None  # where the rating comes from ('goodreads', ...); older files have none
 
 
 @dataclass(frozen=True)
@@ -220,7 +221,9 @@ def rate_books(
 
 def rated_books(store: LibraryStore) -> list[RatedBook]:
     return [
-        RatedBook(f'{r.title} - {r.author}' if r.author else r.title, r.path, r.rating, r.ratings_count)
+        RatedBook(
+            f'{r.title} - {r.author}' if r.author else r.title, r.path, r.rating, r.ratings_count, r.rating_source
+        )
         for r in store.rated()
     ]
 
@@ -269,6 +272,6 @@ def save_ratings(books: list[RatedBook], path: Path) -> None:
 
 def load_ratings(path: Path) -> list[RatedBook]:
     return [
-        RatedBook(item['name'], item['path'], item['rating'], item['ratings_count'])
+        RatedBook(item['name'], item['path'], item['rating'], item['ratings_count'], item.get('source'))
         for item in json.loads(path.read_text(encoding='utf-8'))
     ]

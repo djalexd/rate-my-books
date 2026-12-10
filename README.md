@@ -35,7 +35,9 @@ uv run rate-my-books rate --path /Books --local-path ~/Books  # both in one run
 Goes over the book files (`.mobi`, `.epub`, `.azw3`, `.pdf`) directly in the Dropbox and/or local folder, looks up
 each book's average rating and rating count, and stores them in `ratings.json` (`rating` 0 = no source found it).
 The file is generated and not committed, so run this before `view`, `taste` or `next`.
-`uv run rate-my-books view --ratings ratings.json` prints them ranked.
+`uv run rate-my-books view --ratings ratings.json` prints them ranked by a Bayesian average: each rating is pulled
+toward the library's mean by `--prior-weight` (default 100) virtual ratings, so 4.8 from 12 people does not beat
+4.3 from 50,000, while the number of ratings stops mattering once it is large. The score stays on the 0-5 scale.
 
 State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organized around *books* rather than files:
 

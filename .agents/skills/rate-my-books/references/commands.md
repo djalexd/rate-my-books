@@ -13,7 +13,9 @@ with a `rating_extracted` timestamp are skipped; a source that failed for a book
 In `ratings.json`, `rating` 0 = no source found it; only books with a timestamp are listed, one entry per book.
 
 ## view
-`--ratings RATINGS` (default `ratings.json`).
+`--ratings RATINGS` (default `ratings.json`) · `--prior-weight N` (default 100: virtual ratings at the library
+mean added to every book). Prints `rank. score  name  (rating from count, source)`; score is a Bayesian average
+on the 0-5 scale.
 
 ## taste / next
 - `--readlist-dir READLIST_DIR` (or env `READLIST_DIR`)

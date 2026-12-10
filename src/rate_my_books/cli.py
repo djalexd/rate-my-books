@@ -2,7 +2,7 @@
 
 rate-my-books rate --path /books --ratings ratings.json   # needs ACCESS_TOKEN (Dropbox)
 rate-my-books rate --local-path ~/Books                   # a local folder, alone or with --path
-rate-my-books view --ratings ratings.json                 # library ranked by Goodreads rating
+rate-my-books view --ratings ratings.json                 # library ranked by rating (Bayesian average)
 rate-my-books taste                                       # best fits for your overall taste
 rate-my-books next                                        # builds on what you read recently
 rate-my-books add --title ... --author ... --rating 4     # record a finished book
@@ -22,7 +22,7 @@ from rate_my_books.readlist import add_entry
 from rate_my_books.service import recommend_books
 from rate_my_books.settings import Settings, SettingsError
 from rate_my_books.state import DEFAULT_STATE_PATH, StateError
-from rate_my_books.viewer import adjusted_rating, ranked
+from rate_my_books.viewer import PRIOR_WEIGHT, ranked
 
 
 def _print_picks(heading: str, picks: list[Pick]) -> None:
@@ -78,6 +78,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     view = sub.add_parser('view', help='print the rated library, best first')
     view.add_argument('--ratings', type=Path, default=Path('ratings.json'))
+    view.add_argument(
+        '--prior-weight',
+        type=float,
+        default=PRIOR_WEIGHT,
+        help=f'how many ratings a book needs before its own rating outweighs the library mean (default {PRIOR_WEIGHT})',
+    )
 
     for mode in Mode:
         p = sub.add_parser(mode.value, help=f'recommend ({mode.value} mode)')
@@ -156,8 +162,10 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
         return 0
 
     if args.command == 'view':
-        for i, book in enumerate(ranked(load_ratings(args.ratings))):
-            print(f'{i:2d}. {book.name} - {adjusted_rating(book):.2f} (from {book.ratings_count})')
+        for i, entry in enumerate(ranked(load_ratings(args.ratings), args.prior_weight), 1):
+            book = entry.book
+            source = f', {book.source}' if book.source else ''
+            print(f'{i:3d}. {entry.score:.2f}  {book.name}  ({book.rating:.2f} from {book.ratings_count}{source})')
         return 0
 
     readlist_dir = _readlist_dir(args.readlist_dir or settings.get('READLIST_DIR'))
