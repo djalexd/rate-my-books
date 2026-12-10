@@ -79,8 +79,10 @@ def test_rate_reads_token_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_pat
     (tmp_path / '.env').write_text('ACCESS_TOKEN=from-file\n')
     seen: dict[str, str] = {}
 
-    def fake_rate(token: str, path: str, state: Path, limit: int | None) -> list[RatedBook]:
-        seen['token'] = token
+    def fake_rate(
+        token: str | None, path: str | None, local: Path | None, state: Path, limit: int | None, identify: bool
+    ) -> list[RatedBook]:
+        seen['token'] = str(token)
         seen['state'] = str(state)
         return []
 
@@ -88,6 +90,28 @@ def test_rate_reads_token_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert cli.main(['rate', '--path', '/books']) == 0
     assert seen['token'] == 'from-file'
     assert seen['state'] == str(Path('.cache/state.sqlite'))
+
+
+def test_rate_local_folder_needs_no_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv('ACCESS_TOKEN', raising=False)
+    (tmp_path / 'books').mkdir()
+    seen: dict[str, object] = {}
+
+    def fake_rate(
+        token: str | None, path: str | None, local: Path | None, state: Path, limit: int | None, identify: bool
+    ) -> list[RatedBook]:
+        seen.update(token=token, path=path, local=local, identify=identify)
+        return [RatedBook('Dune - Frank Herbert', str(local), 4.3, 100)]
+
+    monkeypatch.setattr(cli, 'rate_library', fake_rate)
+    assert cli.main(['rate', '--local-path', 'books', '--no-identify']) == 0
+    assert seen == {'token': None, 'path': None, 'local': Path('books'), 'identify': False}
+    assert len(load_ratings(Path('ratings.json'))) == 1
+
+
+def test_rate_needs_a_folder(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(['rate']) == 1
+    assert '--local-path' in capsys.readouterr().err
 
 
 def test_view_never_touches_1password(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

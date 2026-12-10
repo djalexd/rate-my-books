@@ -3,10 +3,12 @@
 Matches `uv run rate-my-books <command> --help`.
 
 ## rate
-`--path PATH` (required, Dropbox folder) · `--ratings RATINGS` (default `ratings.json`) · `--limit LIMIT` (only rate
-this many of the books still to do) · `--state STATE` (default `.cache/state.sqlite`). Resumable: books with a
-`rating_extracted` timestamp in the state file are skipped; failed requests are retried on the next run. In
-`ratings.json`, `rating` 0 = not found; only books with a timestamp are listed.
+`--path PATH` (Dropbox folder, needs `ACCESS_TOKEN`) and/or `--local-path LOCAL_PATH` (local folder; at least one
+is required) · `--ratings RATINGS` (default `ratings.json`) · `--limit LIMIT` (only handle this many of the pending
+books) · `--state STATE` (default `.cache/state.sqlite`) · `--no-identify` (skip the Open Library work lookup).
+State is per book: a Dropbox and a local copy of one book (matched by ISBN, title/author, or Open Library work) are
+rated once. Resumable: books with a `rating_extracted` timestamp are skipped; failed requests are retried on the
+next run. In `ratings.json`, `rating` 0 = not found; only books with a timestamp are listed, one entry per book.
 
 ## view
 `--ratings RATINGS` (default `ratings.json`).

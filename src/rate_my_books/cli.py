@@ -1,6 +1,7 @@
 """Rate a Dropbox library and get book recommendations from an Obsidian read-list.
 
 rate-my-books rate --path /books --ratings ratings.json   # needs ACCESS_TOKEN (Dropbox)
+rate-my-books rate --local-path ~/Books                   # a local folder, alone or with --path
 rate-my-books view --ratings ratings.json                 # library ranked by Goodreads rating
 rate-my-books taste                                       # best fits for your overall taste
 rate-my-books next                                        # builds on what you read recently
@@ -20,7 +21,7 @@ from rate_my_books.rating import load_ratings, rate_library, save_ratings
 from rate_my_books.readlist import add_entry
 from rate_my_books.service import recommend_books
 from rate_my_books.settings import Settings, SettingsError
-from rate_my_books.state import DEFAULT_STATE_PATH
+from rate_my_books.state import DEFAULT_STATE_PATH, StateError
 from rate_my_books.viewer import adjusted_rating, ranked
 
 
@@ -48,8 +49,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest='command', required=True)
 
-    rate = sub.add_parser('rate', help='look up Goodreads ratings for the books in a Dropbox folder')
-    rate.add_argument('--path', required=True, help='Dropbox folder with the books')
+    rate = sub.add_parser('rate', help='look up Goodreads ratings for the books in a Dropbox and/or local folder')
+    rate.add_argument('--path', help='Dropbox folder with the books')
+    rate.add_argument('--local-path', type=Path, help='local folder with the books')
     rate.add_argument('--ratings', type=Path, default=Path('ratings.json'), help='where to store the ratings')
     rate.add_argument('--limit', type=int, help='only rate this many of the not yet rated books')
     rate.add_argument(
@@ -57,6 +59,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_STATE_PATH,
         help='SQLite file with per-book progress; books rated in an earlier run are skipped',
+    )
+    rate.add_argument(
+        '--no-identify',
+        dest='identify',
+        action='store_false',
+        help='skip the Open Library work lookup (which finds copies of one book filed under different names)',
     )
 
     view = sub.add_parser('view', help='print the rated library, best first')
@@ -115,11 +123,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _run(args: argparse.Namespace, settings: Settings) -> int:
     if args.command == 'rate':
-        token = settings.get('ACCESS_TOKEN')
-        if not token:
-            print('No ACCESS_TOKEN specified: set it in the environment or .env', file=sys.stderr)
+        if args.path is None and args.local_path is None:
+            print('Pass --path (Dropbox folder) and/or --local-path (local folder)', file=sys.stderr)
             return 1
-        books = rate_library(token, args.path, args.state, args.limit)
+        local_path = args.local_path.expanduser() if args.local_path else None
+        if local_path is not None and not local_path.is_dir():
+            print(f'Local folder does not exist: {local_path}', file=sys.stderr)
+            return 1
+        token = None
+        if args.path is not None:
+            token = settings.get('ACCESS_TOKEN')
+            if not token:
+                print('No ACCESS_TOKEN specified: set it in the environment or .env', file=sys.stderr)
+                return 1
+        try:
+            books = rate_library(token, args.path, local_path, args.state, args.limit, args.identify)
+        except StateError as e:
+            print(e, file=sys.stderr)
+            return 1
         save_ratings(books, args.ratings)
         print(f'Stored {len(books)} ratings at {args.ratings}')
         return 0

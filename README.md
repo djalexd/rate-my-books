@@ -25,19 +25,33 @@ A value starting with `op://` is read from 1Password with the [`op` CLI](https:/
 over both.
 
 ## 1. rate the library
-`ACCESS_TOKEN=<dropbox token> uv run rate-my-books rate --path <path_in_dropbox> --ratings ratings.json`
+```
+ACCESS_TOKEN=<dropbox token> uv run rate-my-books rate --path <path_in_dropbox>
+uv run rate-my-books rate --local-path ~/Books               # no token needed
+uv run rate-my-books rate --path /Books --local-path ~/Books  # both in one run
+```
 
-Goes over every `.mobi` file in the Dropbox folder, looks up its Goodreads average rating and rating
-count, and stores them in `ratings.json` (`rating` 0 = not found). The file is generated and not committed,
-so run this once before `view`, `taste` or `next`.
-
-The run is resumable: progress is saved per book in a SQLite file (`--state`, default `.cache/state.sqlite`).
-Each book (keyed by its Dropbox path) gets a `rating_extracted` timestamp once it was looked up, and books that
-have one are skipped on the next run. A failed request (network error, or Goodreads throttling) leaves the
-book without a timestamp so the next run retries it, and the run stops after 5 failures in a row. Ctrl+C keeps
-what was done so far. `ratings.json` only contains books with a timestamp. `--limit N` rates at most N of the
-books still to do, so `rate --limit 50` can be run repeatedly.
+Goes over the book files (`.mobi`, `.epub`, `.azw3`, `.pdf`) directly in the Dropbox and/or local folder, looks up
+each book's Goodreads average rating and rating count, and stores them in `ratings.json` (`rating` 0 = not found).
+The file is generated and not committed, so run this before `view`, `taste` or `next`.
 `uv run rate-my-books view --ratings ratings.json` prints them ranked.
+
+State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organized around *books* rather than files:
+
+- **Locations.** Every file is a location (`dropbox` or `local`) of a book. A new file is matched to a known book by
+  its ISBN, then by normalized title and author, then by a close title (with the same numbers, so volume 2 is not
+  volume 3, and a compatible author). A book in Dropbox and on disk is therefore rated once. Files that disappear
+  from a listed folder are forgotten; the book keeps its rating.
+- **Identifiers.** The ISBN embedded in local `.epub`, `.mobi` and `.azw3` files is read once per file (Dropbox
+  files would have to be downloaded, so they are not). Each book is also looked up on Open Library for its *work*
+  id, which all editions and translations share; two books that turn out to be the same work are merged (`--no-identify`
+  skips this lookup).
+- **Ratings.** Goodreads is searched by ISBN when one is known (an exact edition), then by title and author.
+- **Resumable.** A book gets a `rating_extracted` timestamp once its rating was looked up, and books that have one
+  are skipped on the next run. A failed request (network error, Goodreads or Open Library throttling) leaves that step
+  pending for the next run, and the run stops after 5 failures in a row. Progress is saved per book, so Ctrl+C keeps
+  what was done. `ratings.json` only lists books with a timestamp. `--limit N` handles at most N pending books, so
+  `rate --limit 50` can be run repeatedly.
 
 ## 2. keep a read-list
 One markdown note per book, anywhere under an Obsidian directory. A note is a book when its frontmatter has a `title`:

@@ -1,5 +1,6 @@
-"""Goodreads search-page scraping, shared by rate.py."""
+"""Goodreads scraping: the rating of a book from a search by title or ISBN."""
 
+import json
 import logging
 import re
 
@@ -25,27 +26,42 @@ def extract_rating_and_count(text: str) -> tuple[float | None, int | None]:
     return float(match.group(1)), int(match.group(2).replace(',', ''))
 
 
-def get_best_rating(name: str) -> tuple[float, int]:
-    """Rating and rating count of the first Goodreads search hit.
+def _book_page_rating(soup: BeautifulSoup) -> tuple[float, int] | None:
+    """A book page (where an ISBN search lands) carries its rating as schema.org JSON-LD."""
+    for script in soup.find_all('script', type='application/ld+json'):
+        try:
+            data = json.loads(script.string or '')
+        except ValueError:
+            continue
+        aggregate = data.get('aggregateRating') if isinstance(data, dict) else None
+        if isinstance(aggregate, dict) and aggregate.get('ratingValue') is not None:
+            return float(aggregate['ratingValue']), int(aggregate.get('ratingCount') or 0)
+    return None
+
+
+def parse_rating(html: str) -> tuple[float, int] | None:
+    """Rating and count of the first hit of a search page, or of a book page; None if neither is found."""
+    soup = BeautifulSoup(html, 'html.parser')
+    if soup.find('a', class_='bookTitle'):
+        mini = soup.find('span', class_='minirating')
+        rating, count = extract_rating_and_count(mini.get_text(strip=True)) if mini else (None, None)
+        return (rating, count) if rating is not None and count is not None else None
+    return _book_page_rating(soup)
+
+
+def get_best_rating(query: str) -> tuple[float, int]:
+    """Rating and rating count for a Goodreads search (title and author, or an ISBN).
 
     Returns (-1.0, 0) when the request fails (so it can be retried later) and
     (0.0, 0) when nothing usable was found.
     """
     try:
-        r = _session.get('https://www.goodreads.com/search', params={'q': name}, headers=HEADERS, timeout=10)
+        r = _session.get('https://www.goodreads.com/search', params={'q': query}, headers=HEADERS, timeout=10)
     except requests.RequestException as e:
         logging.error(f'Error fetching data from goodreads: {e}')
         return -1.0, 0
     if r.status_code != 200:
         # throttling or a block page: retry later rather than record the book as not found
-        logging.error(f'Goodreads answered {r.status_code} for {name!r}')
+        logging.error(f'Goodreads answered {r.status_code} for {query!r}')
         return -1.0, 0
-    soup = BeautifulSoup(r.text, 'html.parser')
-    titles = soup.find_all('a', class_='bookTitle')
-    ratings = soup.find_all('span', class_='minirating')
-    if not titles or not ratings:
-        return 0.0, 0
-    rating, count = extract_rating_and_count(ratings[0].get_text(strip=True))
-    if rating is None or count is None:
-        return 0.0, 0
-    return rating, count
+    return parse_rating(r.text) or (0.0, 0)
