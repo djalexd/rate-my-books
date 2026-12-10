@@ -28,8 +28,15 @@ over both.
 `ACCESS_TOKEN=<dropbox token> uv run rate-my-books rate --path <path_in_dropbox> --ratings ratings.json`
 
 Goes over every `.mobi` file in the Dropbox folder, looks up its Goodreads average rating and rating
-count, and stores them in `ratings.json` (`rating` 0 = not found, -1 = request failed). The file is
-generated and not committed, so run this once before `view`, `taste` or `next`.
+count, and stores them in `ratings.json` (`rating` 0 = not found). The file is generated and not committed,
+so run this once before `view`, `taste` or `next`.
+
+The run is resumable: progress is saved per book in a SQLite file (`--state`, default `.cache/state.sqlite`).
+Each book (keyed by its Dropbox path) gets a `rating_extracted` timestamp once it was looked up, and books that
+have one are skipped on the next run. A failed request (network error, or Goodreads throttling) leaves the
+book without a timestamp so the next run retries it, and the run stops after 5 failures in a row. Ctrl+C keeps
+what was done so far. `ratings.json` only contains books with a timestamp. `--limit N` rates at most N of the
+books still to do, so `rate --limit 50` can be run repeatedly.
 `uv run rate-my-books view --ratings ratings.json` prints them ranked.
 
 ## 2. keep a read-list

@@ -79,13 +79,15 @@ def test_rate_reads_token_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_pat
     (tmp_path / '.env').write_text('ACCESS_TOKEN=from-file\n')
     seen: dict[str, str] = {}
 
-    def fake_rate(token: str, path: str, limit: int | None) -> list[RatedBook]:
+    def fake_rate(token: str, path: str, state: Path, limit: int | None) -> list[RatedBook]:
         seen['token'] = token
+        seen['state'] = str(state)
         return []
 
     monkeypatch.setattr(cli, 'rate_library', fake_rate)
     assert cli.main(['rate', '--path', '/books']) == 0
     assert seen['token'] == 'from-file'
+    assert seen['state'] == str(Path('.cache/state.sqlite'))
 
 
 def test_view_never_touches_1password(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

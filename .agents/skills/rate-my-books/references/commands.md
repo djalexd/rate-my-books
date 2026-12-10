@@ -4,7 +4,9 @@ Matches `uv run rate-my-books <command> --help`.
 
 ## rate
 `--path PATH` (required, Dropbox folder) · `--ratings RATINGS` (default `ratings.json`) · `--limit LIMIT` (only rate
-this many books). In `ratings.json`, `rating` 0 = not found, -1 = request failed.
+this many of the books still to do) · `--state STATE` (default `.cache/state.sqlite`). Resumable: books with a
+`rating_extracted` timestamp in the state file are skipped; failed requests are retried on the next run. In
+`ratings.json`, `rating` 0 = not found; only books with a timestamp are listed.
 
 ## view
 `--ratings RATINGS` (default `ratings.json`).

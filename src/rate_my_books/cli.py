@@ -20,6 +20,7 @@ from rate_my_books.rating import load_ratings, rate_library, save_ratings
 from rate_my_books.readlist import add_entry
 from rate_my_books.service import recommend_books
 from rate_my_books.settings import Settings, SettingsError
+from rate_my_books.state import DEFAULT_STATE_PATH
 from rate_my_books.viewer import adjusted_rating, ranked
 
 
@@ -50,7 +51,13 @@ def _build_parser() -> argparse.ArgumentParser:
     rate = sub.add_parser('rate', help='look up Goodreads ratings for the books in a Dropbox folder')
     rate.add_argument('--path', required=True, help='Dropbox folder with the books')
     rate.add_argument('--ratings', type=Path, default=Path('ratings.json'), help='where to store the ratings')
-    rate.add_argument('--limit', type=int, help='only rate this many books')
+    rate.add_argument('--limit', type=int, help='only rate this many of the not yet rated books')
+    rate.add_argument(
+        '--state',
+        type=Path,
+        default=DEFAULT_STATE_PATH,
+        help='SQLite file with per-book progress; books rated in an earlier run are skipped',
+    )
 
     view = sub.add_parser('view', help='print the rated library, best first')
     view.add_argument('--ratings', type=Path, default=Path('ratings.json'))
@@ -112,7 +119,7 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
         if not token:
             print('No ACCESS_TOKEN specified: set it in the environment or .env', file=sys.stderr)
             return 1
-        books = rate_library(token, args.path, args.limit)
+        books = rate_library(token, args.path, args.state, args.limit)
         save_ratings(books, args.ratings)
         print(f'Stored {len(books)} ratings at {args.ratings}')
         return 0

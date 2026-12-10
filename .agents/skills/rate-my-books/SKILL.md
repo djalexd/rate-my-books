@@ -10,7 +10,7 @@ Run everything with `uv run rate-my-books <command>` from the repo root. If the 
 
 | Command | Use it to | Needs |
 |---|---|---|
-| `rate --path <dropbox_path>` | Look up Goodreads ratings for the library, store them in `ratings.json` | `ACCESS_TOKEN`; network, slow |
+| `rate --path <dropbox_path>` | Look up Goodreads ratings for the library, store them in `ratings.json` | `ACCESS_TOKEN`; network, slow but resumable (rerun to continue) |
 | `view` | Print the rated library, best first | `ratings.json` |
 | `taste` | Recommend by overall taste (long-term) | `READLIST_DIR`, `ratings.json` |
 | `next` | Recommend based on recent reads (older reads decay, prefers adjacent books) | `READLIST_DIR`, `ratings.json` |

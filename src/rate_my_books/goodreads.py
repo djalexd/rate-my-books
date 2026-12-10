@@ -14,6 +14,7 @@ HEADERS = {
         '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
     ),
 }
+_session = requests.Session()  # reuse the connection across books
 _RATING_PATTERN = re.compile(r'(\d+\.\d+)\s+avg rating\s+—\s+([\d,]+)\s+ratings')
 
 
@@ -31,9 +32,13 @@ def get_best_rating(name: str) -> tuple[float, int]:
     (0.0, 0) when nothing usable was found.
     """
     try:
-        r = requests.get('https://www.goodreads.com/search', params={'q': name}, headers=HEADERS, timeout=5)
+        r = _session.get('https://www.goodreads.com/search', params={'q': name}, headers=HEADERS, timeout=10)
     except requests.RequestException as e:
         logging.error(f'Error fetching data from goodreads: {e}')
+        return -1.0, 0
+    if r.status_code != 200:
+        # throttling or a block page: retry later rather than record the book as not found
+        logging.error(f'Goodreads answered {r.status_code} for {name!r}')
         return -1.0, 0
     soup = BeautifulSoup(r.text, 'html.parser')
     titles = soup.find_all('a', class_='bookTitle')
