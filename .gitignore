@@ -72,8 +72,7 @@ target/
 # Jupyter Notebook
 .ipynb_checkpoints
 
-# pyenv
-.python-version
+# pyenv / uv: .python-version is committed on purpose (pins the Python uv uses)
 
 # celery beat schedule file
 celerybeat-schedule
