@@ -3,6 +3,8 @@
 rate-my-books rate --path /books --ratings ratings.json   # needs ACCESS_TOKEN (Dropbox)
 rate-my-books rate --local-path ~/Books                   # a local folder, alone or with --path
 rate-my-books view --ratings ratings.json                 # library ranked by rating (Bayesian average)
+rate-my-books view --genre 'science fiction'             # only one genre
+rate-my-books genres                                      # books per genre, and tags no genre covers yet
 rate-my-books taste                                       # best fits for your overall taste
 rate-my-books next                                        # builds on what you read recently
 rate-my-books add --title ... --author ... --rating 4     # record a finished book
@@ -11,17 +13,20 @@ rate-my-books import --path /books/Read --dry-run         # read-list notes from
 
 import argparse
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 
+from rate_my_books.genres import DEFAULT_MAP_PATH, GenreMap, load_genre_map
 from rate_my_books.importer import import_books, list_books
 from rate_my_books.model import Mode, Params, Pick
-from rate_my_books.rating import ALL_SOURCES, GOOGLEBOOKS, load_ratings, rate_library, save_ratings
+from rate_my_books.rating import load_ratings, rate_library, save_ratings
 from rate_my_books.readlist import add_entry
 from rate_my_books.service import recommend_books
 from rate_my_books.settings import Settings, SettingsError
-from rate_my_books.state import DEFAULT_STATE_PATH, StateError
+from rate_my_books.state import DEFAULT_STATE_PATH, LibraryStore, StateError
+from rate_my_books.steps import ALL_STEPS, GOOGLEBOOKS
 from rate_my_books.viewer import PRIOR_WEIGHT, ranked
 
 
@@ -39,10 +44,13 @@ def _print_picks(heading: str, picks: list[Pick]) -> None:
 
 def _sources(raw: str) -> tuple[str, ...]:
     names = tuple(dict.fromkeys(n.strip().lower() for n in raw.split(',') if n.strip()))
-    unknown = [n for n in names if n not in ALL_SOURCES]
+    unknown = [n for n in names if n not in ALL_STEPS]
     if unknown or not names:
-        raise argparse.ArgumentTypeError(f'choose from {", ".join(ALL_SOURCES)}')
+        raise argparse.ArgumentTypeError(f'choose from {", ".join(ALL_STEPS)}')
     return names
+
+
+_GENRE_MAP_HELP = f'extra genre patterns, {{"genre": ["pattern", ...]}} (default: {DEFAULT_MAP_PATH} if present)'
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -71,10 +79,11 @@ def _build_parser() -> argparse.ArgumentParser:
     rate.add_argument(
         '--sources',
         type=_sources,
-        default=ALL_SOURCES,
-        help=f'comma-separated rating sources (default: {",".join(ALL_SOURCES)}); openlibrary also finds copies of '
-        'one book filed under different names, googlebooks needs GOOGLE_BOOKS_API_KEY',
+        default=ALL_STEPS,
+        help=f'comma-separated ingestion steps (default: {",".join(ALL_STEPS)}); openlibrary also finds copies of '
+        'one book filed under different names and gives subjects, googlebooks needs GOOGLE_BOOKS_API_KEY',
     )
+    rate.add_argument('--genre-map', type=Path, help=_GENRE_MAP_HELP)
 
     view = sub.add_parser('view', help='print the rated library, best first')
     view.add_argument('--ratings', type=Path, default=Path('ratings.json'))
@@ -84,6 +93,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=PRIOR_WEIGHT,
         help=f'how many ratings a book needs before its own rating outweighs the library mean (default {PRIOR_WEIGHT})',
     )
+    view.add_argument('--genre', help="only books of this genre (a part is enough: 'science' finds science fiction)")
+
+    genres = sub.add_parser('genres', help='books per genre, and the most common tags that map to no genre')
+    genres.add_argument('--state', type=Path, default=DEFAULT_STATE_PATH, help='the state file `rate` writes')
+    genres.add_argument('--genre-map', type=Path, help=_GENRE_MAP_HELP)
+    genres.add_argument('--top', type=int, default=30, help='how many unmapped tags to list (default 30)')
 
     for mode in Mode:
         p = sub.add_parser(mode.value, help=f'recommend ({mode.value} mode)')
@@ -114,6 +129,28 @@ def _build_parser() -> argparse.ArgumentParser:
     imp.add_argument('--readlist-dir')
     imp.add_argument('--dry-run', action='store_true', help='print what would be written, write nothing')
     return parser
+
+
+def _print_genres(state: Path, genre_map: GenreMap, top: int) -> int:
+    if not state.is_file():
+        print(f'No state file at {state}: run `rate` first', file=sys.stderr)
+        return 1
+    with LibraryStore.open(state) as store:
+        books = store.books_with_files()
+        tags = {book_id: by_source for book_id, by_source in store.tags().items() if book_id in books}
+    counts: Counter[str] = Counter()
+    for book_id in books:
+        counts.update(genre_map.classify(tags.get(book_id, {})) or ['(no genre)'])
+    print(f'{len(books)} books, {len(tags)} with tags')
+    for genre, count in counts.most_common():
+        print(f'{count:5d}  {genre}')
+    unmapped = genre_map.unmapped(tags).most_common(top)
+    if unmapped:
+        print()
+        print(f'Most common tags that map to no genre (add patterns to {DEFAULT_MAP_PATH} or genres.py):')
+        for tag, count in unmapped:
+            print(f'{count:5d}  {tag}')
+    return 0
 
 
 def _readlist_dir(raw: str | None) -> Path | None:
@@ -152,9 +189,12 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
                 print('No ACCESS_TOKEN specified: set it in the environment or .env', file=sys.stderr)
                 return 1
         try:
+            genre_map = load_genre_map(args.genre_map)
             google_key = settings.get('GOOGLE_BOOKS_API_KEY') if GOOGLEBOOKS in args.sources else None
-            books = rate_library(token, args.path, local_path, args.state, args.limit, args.sources, google_key)
-        except StateError as e:
+            books = rate_library(
+                token, args.path, local_path, args.state, args.limit, args.sources, google_key, genre_map=genre_map
+            )
+        except (StateError, ValueError) as e:
             print(e, file=sys.stderr)
             return 1
         save_ratings(books, args.ratings)
@@ -162,11 +202,20 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
         return 0
 
     if args.command == 'view':
-        for i, entry in enumerate(ranked(load_ratings(args.ratings), args.prior_weight), 1):
+        for i, entry in enumerate(ranked(load_ratings(args.ratings), args.prior_weight, genre=args.genre), 1):
             book = entry.book
             source = f', {book.source}' if book.source else ''
-            print(f'{i:3d}. {entry.score:.2f}  {book.name}  ({book.rating:.2f} from {book.ratings_count}{source})')
+            genres = f'  [{", ".join(book.genres)}]' if book.genres else ''
+            line = f'{i:3d}. {entry.score:.2f}  {book.name}  ({book.rating:.2f} from {book.ratings_count}{source})'
+            print(line + genres)
         return 0
+
+    if args.command == 'genres':
+        try:
+            return _print_genres(args.state, load_genre_map(args.genre_map), args.top)
+        except (StateError, ValueError) as e:
+            print(e, file=sys.stderr)
+            return 1
 
     readlist_dir = _readlist_dir(args.readlist_dir or settings.get('READLIST_DIR'))
     if readlist_dir is None:

@@ -101,17 +101,23 @@ def _best_title_match(title: str, found: list[OpenLibraryBook], min_score: int =
 def _author_subjects(title: str, author: str, max_subjects: int = 8) -> OpenLibraryBook | None:
     """Stand-in for a book Open Library only knows under another title (typically a translation):
     the subjects most common across the author's works. Rating is left unknown."""
-    wanted = normalize(author)
-    works = [
-        b
-        for b in _search({'author': author, 'limit': 25})
-        if b.author and fuzz.ratio(wanted, normalize(b.author)) >= 85
-    ]
-    counts = Counter(s for w in works for s in set(w.subjects))
-    common = [s for s, c in counts.most_common() if c >= 2][:max_subjects]
+    common = _common_subjects(author, _search({'author': author, 'limit': 25}), max_subjects)
     if not common:
         return None
     return OpenLibraryBook(title=title, author=author, subjects=common, rating=None, rating_count=None)
+
+
+def _common_subjects(author: str, found: list[OpenLibraryBook], max_subjects: int) -> list[str]:
+    """Subjects shared by at least two of the author's works, most common first."""
+    wanted = normalize(author)
+    works = [b for b in found if b.author and fuzz.ratio(wanted, normalize(b.author)) >= 85]
+    counts = Counter(s for w in works for s in set(w.subjects))
+    return [s for s, c in counts.most_common() if c >= 2][:max_subjects]
+
+
+def author_subjects(author: str, max_subjects: int = 8) -> list[str]:
+    """The subjects most common across the author's works. Raises OpenLibraryError when the request fails."""
+    return _common_subjects(author, _fetch({'author': author, 'limit': 25}), max_subjects)
 
 
 def find_book(title: str, author: str | None = None) -> OpenLibraryBook | None:

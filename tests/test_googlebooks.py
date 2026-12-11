@@ -41,15 +41,43 @@ def test_most_rated_matching_edition(monkeypatch: pytest.MonkeyPatch) -> None:
         return _Response(200, DUNE if params['q'].startswith('intitle') else {})
 
     monkeypatch.setattr(books._session, 'get', get)
-    assert books.lookup('Dune', 'Frank Herbert', '9780441013593') == Found(4.5, 120)
+    assert books.lookup('Dune', 'Frank Herbert', '9780441013593').found == Found(4.5, 120)
     assert [p['q'] for p in seen] == ['isbn:9780441013593', 'intitle:"Dune" inauthor:"Frank Herbert"']
     assert seen[0]['key'] == KEY
+
+
+def test_categories_of_the_matching_volumes(monkeypatch: pytest.MonkeyPatch) -> None:
+    books = GoogleBooks(KEY)
+    volumes = {
+        'items': [
+            {
+                'volumeInfo': {
+                    'title': 'Dune',
+                    'authors': ['Frank Herbert'],
+                    'categories': ['Fiction / Science Fiction'],
+                }
+            },
+            {'volumeInfo': {'title': 'Dune', 'categories': ['Fiction', 'Fiction / Science Fiction']}},
+            {'volumeInfo': {'title': 'Cooking', 'categories': ['Cooking']}},  # not the book
+        ]
+    }
+    seen: list[dict[str, Any]] = []
+
+    def get(url: str, params: dict[str, Any], **kwargs: object) -> _Response:
+        seen.append(params)
+        return _Response(200, volumes)
+
+    monkeypatch.setattr(books._session, 'get', get)
+    found = books.lookup('Dune', 'Frank Herbert', None)
+    assert found.found is None  # no ratings, but the categories still count
+    assert found.tags == ('Fiction / Science Fiction', 'Fiction')
+    assert 'categories' in seen[0]['fields']
 
 
 def test_nothing_rated_is_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     books = GoogleBooks(KEY)
     monkeypatch.setattr(books._session, 'get', lambda *a, **k: _Response(200, {}))
-    assert books.lookup('Dune', None, None) is None
+    assert not books.lookup('Dune', None, None)
 
 
 def test_quota_exceeded_is_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -38,6 +38,7 @@ The file is generated and not committed, so run this before `view`, `taste` or `
 `uv run rate-my-books view --ratings ratings.json` prints them ranked by a Bayesian average: each rating is pulled
 toward the library's mean by `--prior-weight` (default 100) virtual ratings, so 4.8 from 12 people does not beat
 4.3 from 50,000, while the number of ratings stops mattering once it is large. The score stays on the 0-5 scale.
+Each line ends with the book's genres; `view --genre adventure` shows one genre (a part of the name is enough).
 
 State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organized around *books* rather than files:
 
@@ -58,11 +59,23 @@ State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organiz
   Each source is searched by ISBN when one is known (an exact edition), then by title and author; a hit only counts
   when its title (and author, when both are known) matches, so a missed book is preferred over a wrong rating.
   Every source's answer is stored, and the book takes the rating with the most ratings.
-- **Resumable.** A book gets a `rating_extracted` timestamp once every source answered (found or not), and books
-  that have one are skipped on the next run. A failed request (network error, throttling, a bot challenge) leaves that
-  source pending for the book, so the next run only asks the sources that failed. A source that fails 5 times in a
-  row is left out for the rest of the run, and the run stops when all of them are. Progress is saved per book, so Ctrl+C keeps
-  what was done. `ratings.json` only lists books with a timestamp. `--limit N` handles at most N pending books, so
+- **Genres.** Open Library subjects (for a book it does not know, the subjects common across the author's works) and
+  Google Books categories are stored as raw tags per source. `genres.py` maps them onto about 20 genres (science
+  fiction, fantasy, adventure, travel, historical, crime & mystery, ...) when `ratings.json` is written, so changing
+  the mapping needs no new lookups: run `rate` again (nothing is fetched for books already done). Sources word things
+  differently, so the table is kept by hand: `uv run rate-my-books genres` shows how many books each genre has and
+  the most common tags that map to nothing yet. Add patterns to `genres.py`, or to a `genre-map.json` next to where
+  you run it (`{"classics": ["romanian literature"], "cooking": ["cookery"]}`, extra patterns per genre, a new name
+  adds a genre).
+- **Steps.** Each source is a small step function (`steps.py`) that takes a book and returns a rating, raw tags and
+  an Open Library work id; `pipeline.py` runs the declared steps for every book and owns saving, resuming, failures
+  and merging, so a step can be tested on its own.
+- **Resumable.** A book gets a `rating_extracted` timestamp once every step answered (found or not). The next run
+  only runs the steps that have not answered for a book yet, so books that have a timestamp are skipped, except for
+  a step added later (after upgrading, Open Library runs once more for every book to collect subjects; the other
+  sources are not asked again). A failed request (network error, throttling, a bot challenge) leaves that step
+  pending for the book. A step that fails 5 times in a row is left out for the rest of the run, and the run stops
+  when all of them are. Progress is saved per book, so Ctrl+C keeps what was done. `ratings.json` only lists books with a timestamp. `--limit N` handles at most N pending books, so
   `rate --limit 50` can be run repeatedly.
 
 ## 2. keep a read-list

@@ -1,15 +1,16 @@
 """Resumable library state in a SQLite file: books, their identifiers, and where their files are.
 
-A *book* carries the rating and the `rating_extracted` timestamp; each rating source's answer is kept in *ratings*
-and the book takes the one with the most ratings. Its files are *locations* (a Dropbox path or a
-local path), so a book that is both in Dropbox and on disk is rated once. A new file is matched to a known book by
+A *book* carries the rating and the `rating_extracted` timestamp. Each ingestion step's answer for a book is kept in
+*ratings* (a rating, or NULL when the step found none; the row also marks the step as done for that book) and the raw
+genre tags it found in *tags*; the book takes the rating with the most ratings. Its files are *locations* (a Dropbox
+path or a local path), so a book that is both in Dropbox and on disk is rated once. A new file is matched to a book by
 ISBN, then by normalized title and author, then by a close title (same numbers, compatible author). Open Library
 work ids are recorded as *identifiers*; two books that turn out to share one are merged.
 """
 
 import re
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,7 +21,7 @@ from rapidfuzz import fuzz, process
 from rate_my_books.text import normalize
 
 DEFAULT_STATE_PATH = Path('.cache/state.sqlite')
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 TITLE_MATCH = 90  # fuzz.ratio of normalized titles
 AUTHOR_MATCH = 85  # fuzz.token_sort_ratio of normalized authors ("Brown Dan" == "Dan Brown")
 
@@ -37,6 +38,24 @@ CREATE TABLE ratings (
     PRIMARY KEY (book_id, source)
 );
 """
+
+_TAGS_SCHEMA = """
+CREATE TABLE tags (
+    book_id INTEGER NOT NULL REFERENCES books (id),
+    source  TEXT NOT NULL,                  -- the step, or 'step:detail' (e.g. 'openlibrary:author')
+    tag     TEXT NOT NULL,                  -- as the source wrote it, lowercased; genres.py maps it to a genre
+    PRIMARY KEY (book_id, source, tag)
+);
+"""
+
+# v3 -> v4: genre tags. The Open Library step ran without keeping its subjects, so its answers are dropped and it
+# runs again; the other sources' answers and every book's rating are kept.
+_UPGRADE_FROM_3 = (
+    _TAGS_SCHEMA
+    + """
+DELETE FROM ratings WHERE source = 'openlibrary';
+"""
+)
 
 # v2 -> v3: per-source ratings. v2 ratings came from scraping the Goodreads search page, which Goodreads now
 # answers with a bot challenge, so they are dropped and looked up again; files and identifiers are kept.
@@ -81,6 +100,7 @@ CREATE INDEX locations_book ON locations (book_id);
 CREATE INDEX identifiers_book ON identifiers (book_id);
 """
     + _RATINGS_SCHEMA
+    + _TAGS_SCHEMA
 )
 
 
@@ -104,9 +124,8 @@ class PendingBook:
     title: str
     author: str | None
     isbn: str | None
-    needs_identity: bool
-    needs_rating: bool
-    answered: frozenset[str] = frozenset()  # sources that already gave their rating (or said they have none)
+    answered: frozenset[str] = frozenset()  # steps that already answered for this book
+    rated: bool = False  # has a `rating_extracted` timestamp
 
 
 @dataclass(frozen=True)
@@ -163,10 +182,9 @@ class LibraryStore:
                 if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'books'").fetchone():
                     raise StateError(f'{path} was written by an older version; delete it to start over')
                 connection.executescript(_SCHEMA + f'PRAGMA user_version = {SCHEMA_VERSION};')
-            elif version == 2:
-                connection.executescript(
-                    'BEGIN;' + _UPGRADE_FROM_2 + f'PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;'
-                )
+            elif version in (2, 3):
+                upgrade = (_UPGRADE_FROM_2 + _TAGS_SCHEMA) if version == 2 else _UPGRADE_FROM_3
+                connection.executescript('BEGIN;' + upgrade + f'PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;')
             elif version != SCHEMA_VERSION:
                 raise StateError(f'{path} has schema version {version}, expected {SCHEMA_VERSION}')
             yield cls(connection)
@@ -272,37 +290,30 @@ class LibraryStore:
 
     # --- work to do -------------------------------------------------------------------------------------------
 
-    def pending(self) -> list[PendingBook]:
-        """Books with a file that still need an Open Library work or a rating, oldest first."""
+    def pending(self, steps: Sequence[str]) -> list[PendingBook]:
+        """Books with a file for which some of `steps` has not answered yet, oldest first."""
         rows = self._db.execute(
-            'SELECT b.id, b.title, b.author, b.identified_at IS NULL, b.rating_extracted IS NULL, '
+            'SELECT b.id, b.title, b.author, b.rating_extracted IS NOT NULL, '
             "(SELECT MIN(value) FROM identifiers i WHERE i.book_id = b.id AND i.scheme = 'isbn') "
-            'FROM books b WHERE (b.identified_at IS NULL OR b.rating_extracted IS NULL) '
-            'AND EXISTS (SELECT 1 FROM locations l WHERE l.book_id = b.id) ORDER BY b.id'
+            'FROM books b WHERE EXISTS (SELECT 1 FROM locations l WHERE l.book_id = b.id) ORDER BY b.id'
         )
-        return [
-            PendingBook(
-                int(r[0]),
-                r[1],
-                r[2],
-                r[5],
-                needs_identity=bool(r[3]),
-                needs_rating=bool(r[4]),
-                answered=self.answered(int(r[0])),
-            )
-            for r in rows
-        ]
+        books = []
+        for r in rows.fetchall():
+            answered = self.answered(int(r[0]))
+            if not set(steps) <= answered:
+                books.append(PendingBook(int(r[0]), r[1], r[2], r[4], answered=answered, rated=bool(r[3])))
+        return books
 
     def answered(self, book_id: int) -> frozenset[str]:
         return frozenset(row[0] for row in self._db.execute('SELECT source FROM ratings WHERE book_id = ?', (book_id,)))
 
+    def is_rated(self, book_id: int) -> bool:
+        row = self._db.execute('SELECT rating_extracted IS NOT NULL FROM books WHERE id = ?', (book_id,)).fetchone()
+        return bool(row and row[0])
+
     def count_books(self) -> int:
         row = self._db.execute('SELECT COUNT(DISTINCT book_id) FROM locations').fetchone()
         return int(row[0])
-
-    def needs_rating(self, book_id: int) -> bool:
-        row = self._db.execute('SELECT rating_extracted IS NULL FROM books WHERE id = ?', (book_id,)).fetchone()
-        return bool(row and row[0])
 
     # --- results ----------------------------------------------------------------------------------------------
 
@@ -337,17 +348,33 @@ class LibraryStore:
         self._db.execute('UPDATE identifiers SET book_id = ? WHERE book_id = ?', (keep, drop))
         self._db.execute('UPDATE OR IGNORE ratings SET book_id = ? WHERE book_id = ?', (keep, drop))
         self._db.execute('DELETE FROM ratings WHERE book_id = ?', (drop,))  # sources both books had
+        self._db.execute('UPDATE OR IGNORE tags SET book_id = ? WHERE book_id = ?', (keep, drop))
+        self._db.execute('DELETE FROM tags WHERE book_id = ?', (drop,))
         self._db.execute('DELETE FROM books WHERE id = ?', (drop,))
         return keep
 
     def record_source_rating(
-        self, book_id: int, source: str, rating: float | None, ratings_count: int | None, at: datetime
+        self,
+        book_id: int,
+        source: str,
+        rating: float | None,
+        ratings_count: int | None,
+        at: datetime,
+        tags: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
-        """One source's answer for the book; `rating` None means the source does not know it."""
+        """One step's answer for the book: `rating` None means it does not know the book; `tags` are the raw genre
+        tags it found, by label (the step's name, or 'step:detail'). Replaces the step's earlier answer and tags."""
         self._db.execute(
             'INSERT OR REPLACE INTO ratings (book_id, source, rating, ratings_count, extracted_at) '
             'VALUES (?, ?, ?, ?, ?)',
             (book_id, source, rating, ratings_count, _stamp(at)),
+        )
+        self._db.execute(
+            "DELETE FROM tags WHERE book_id = ? AND (source = ? OR source LIKE ? || ':%')", (book_id, source, source)
+        )
+        self._db.executemany(
+            'INSERT OR IGNORE INTO tags (book_id, source, tag) VALUES (?, ?, ?)',
+            [(book_id, label, tag.lower()) for label, found in (tags or {}).items() for tag in found if tag.strip()],
         )
         self._db.execute('UPDATE books SET last_attempt = ? WHERE id = ?', (_stamp(at), book_id))
         self._db.commit()
@@ -385,6 +412,26 @@ class LibraryStore:
             'WHERE b.rating_extracted IS NOT NULL GROUP BY b.id ORDER BY b.id'
         )
         return [RatedEntry(int(r[0]), r[1], r[2], r[3], r[4], r[5], r[6], datetime.fromisoformat(r[7])) for r in rows]
+
+    def book_tags(self, book_id: int) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for source, tag in self._db.execute(
+            'SELECT source, tag FROM tags WHERE book_id = ? ORDER BY source, tag', (book_id,)
+        ):
+            found.setdefault(source, []).append(tag)
+        return found
+
+    def books_with_files(self) -> set[int]:
+        return {int(row[0]) for row in self._db.execute('SELECT DISTINCT book_id FROM locations')}
+
+    def tags(self) -> dict[int, dict[str, list[str]]]:
+        """Raw genre tags of every book, by source label."""
+        found: dict[int, dict[str, list[str]]] = {}
+        for book_id, source, tag in self._db.execute(
+            'SELECT book_id, source, tag FROM tags ORDER BY book_id, source, tag'
+        ):
+            found.setdefault(int(book_id), {}).setdefault(source, []).append(tag)
+        return found
 
     def identifiers(self, book_id: int) -> dict[str, str]:
         rows = self._db.execute(
