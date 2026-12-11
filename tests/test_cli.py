@@ -71,6 +71,45 @@ def test_view_prints_score_rating_count_and_source(tmp_path: Path, capsys: pytes
     assert lines[1].startswith('  2. ')
 
 
+def test_view_shows_and_filters_genres(capsys: pytest.CaptureFixture[str]) -> None:
+    save_ratings(
+        [
+            RatedBook('Dune - Herbert', 'p', 4.27, 1_500_000, 'goodreads', ('science fiction', 'adventure')),
+            RatedBook('Emma - Austen', 'p', 4.0, 900_000, 'goodreads', ('romance', 'classics')),
+            RatedBook('Old', 'p', 3.0, 10),
+        ],
+        Path('ratings.json'),
+    )
+    assert cli.main(['view', '--genre', 'Science']) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == ['  1. 4.27  Dune - Herbert  (4.27 from 1500000, goodreads)  [science fiction, adventure]']
+
+
+def test_genres_command_counts_books_and_lists_unmapped_tags(capsys: pytest.CaptureFixture[str]) -> None:
+    from datetime import UTC, datetime
+
+    from rate_my_books.state import FoundFile, LibraryStore
+
+    t0 = datetime(2026, 12, 10, tzinfo=UTC)
+    with LibraryStore.open(Path('.cache/state.sqlite')) as store:
+        files = [FoundFile(f'/b/{n}.mobi', f'/b/{n}.mobi', n, None) for n in ('dune', 'emma', 'x')]
+        store.sync('dropbox', '/b', files, t0)
+        ids = [b.id for b in store.pending(['openlibrary'])]
+        store.record_source_rating(ids[0], 'openlibrary', None, None, t0, {'openlibrary': ['science fiction']})
+        store.record_source_rating(ids[1], 'openlibrary', None, None, t0, {'openlibrary': ['romanian literature']})
+    assert cli.main(['genres']) == 0
+    out = capsys.readouterr().out
+    assert '3 books, 2 with tags' in out
+    assert '    1  science fiction' in out
+    assert '    2  (no genre)' in out
+    assert '    1  romanian literature' in out.split('map to no genre')[1]
+
+
+def test_genres_command_needs_a_state_file(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(['genres']) == 1
+    assert 'run `rate` first' in capsys.readouterr().err
+
+
 def test_add_writes_a_note_and_is_idempotent(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     argv = ['add', '--readlist-dir', str(tmp_path), '--title', 'The Aleph', '--author', 'Borges', '--rating', '5']
     assert cli.main([*argv, '--date', '2026-10-01']) == 0
@@ -126,6 +165,7 @@ def test_rate_reads_token_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_pat
         limit: int | None,
         sources: tuple[str, ...],
         google_key: str | None,
+        **kwargs: object,
     ) -> list[RatedBook]:
         seen['token'] = str(token)
         seen['state'] = str(state)
@@ -150,6 +190,7 @@ def test_rate_local_folder_needs_no_token(monkeypatch: pytest.MonkeyPatch, tmp_p
         limit: int | None,
         sources: tuple[str, ...],
         google_key: str | None,
+        **kwargs: object,
     ) -> list[RatedBook]:
         seen.update(token=token, path=path, local=local, sources=sources, google_key=google_key)
         return [RatedBook('Dune - Frank Herbert', str(local), 4.3, 100)]
@@ -172,7 +213,7 @@ def test_rate_reads_the_google_books_key(monkeypatch: pytest.MonkeyPatch, tmp_pa
     (tmp_path / 'books').mkdir()
     seen: dict[str, object] = {}
 
-    def fake_rate(*args: object) -> list[RatedBook]:
+    def fake_rate(*args: object, **kwargs: object) -> list[RatedBook]:
         seen['sources'], seen['google_key'] = args[5], args[6]
         return []
 

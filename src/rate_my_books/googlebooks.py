@@ -1,4 +1,4 @@
-"""Google Books ratings (books/v1 volumes search).
+"""Google Books ratings and categories (books/v1 volumes search).
 
 Needs an API key (GOOGLE_BOOKS_API_KEY): the keyless quota is shared by everyone and usually used up. Ratings are
 sparse, but the catalog covers many non-English editions. The key is never logged or put in an error message.
@@ -8,10 +8,10 @@ from typing import Any
 
 import requests
 
-from rate_my_books.lookup import Found, Hit, LookupFailed, best_hit
+from rate_my_books.lookup import Hit, LookupFailed, Match, match
 
 VOLUMES_URL = 'https://www.googleapis.com/books/v1/volumes'
-FIELDS = 'items(volumeInfo(title,authors,averageRating,ratingsCount))'
+FIELDS = 'items(volumeInfo(title,authors,averageRating,ratingsCount,categories))'
 
 
 def _hit(item: dict[str, Any]) -> Hit:
@@ -22,6 +22,7 @@ def _hit(item: dict[str, Any]) -> Hit:
         author=(info.get('authors') or [None])[0],
         rating=float(rating) if isinstance(rating, (int, float)) else None,
         ratings_count=int(info.get('ratingsCount') or 0),
+        tags=tuple(str(c) for c in info.get('categories') or []),
     )
 
 
@@ -51,11 +52,11 @@ class GoogleBooks:
             raise LookupFailed('Google Books answered something other than JSON') from None
         return [_hit(item) for item in items if isinstance(item, dict)]
 
-    def lookup(self, title: str, author: str | None, isbn: str | None) -> Found | None:
-        """By ISBN first (that edition), then by title and author."""
+    def lookup(self, title: str, author: str | None, isbn: str | None) -> Match:
+        """Rating and categories: by ISBN first (that edition), then by title and author."""
         if isbn:
-            found = best_hit(self.search(f'isbn:{isbn}'), title, author, exact=True)
-            if found:
-                return found
+            by_isbn = match(self.search(f'isbn:{isbn}'), title, author, exact=True)
+            if by_isbn:
+                return by_isbn
         query = f'intitle:"{title}"' + (f' inauthor:"{author}"' if author else '')
-        return best_hit(self.search(query), title, author)
+        return match(self.search(query), title, author)

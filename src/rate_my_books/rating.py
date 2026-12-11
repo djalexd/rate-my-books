@@ -1,45 +1,42 @@
-"""Rate the books in a Dropbox and/or local folder from several rating sources.
+"""Rate the books in a Dropbox and/or local folder, and find their genres.
 
-Everything is kept per book in a SQLite state file (see `state.py`), so an interrupted run resumes where it stopped:
-books that already have a `rating_extracted` timestamp are skipped, each source's answer is saved as it comes in
-(so only the sources that failed are asked again), and a book that is both in Dropbox and on disk is rated once.
-
-Sources: Open Library (its work lookup also finds copies of one book filed under different names), Goodreads (the
-autocomplete endpoint) and Google Books (needs an API key). A book takes the rating with the most ratings.
+`rate` lists the folders into the SQLite state file (see `state.py`), then runs the declared ingestion steps
+(`steps.py`) for every book through `pipeline.run_pipeline`: everything is saved as it comes in, so an interrupted run
+resumes where it stopped, a step that failed for a book runs again next time, and a book that is both in Dropbox and on
+disk is handled once. Finally every rated book is exported to `ratings.json`, with its genres (`genres.py`).
 """
 
 import json
 import os
 import sys
-import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 import dropbox  # type: ignore[import-untyped,unused-ignore]
 
-from rate_my_books import goodreads
+from rate_my_books.genres import GenreMap, load_genre_map
 from rate_my_books.googlebooks import GoogleBooks
 from rate_my_books.importer import parse_book_file
-from rate_my_books.lookup import Found, LookupFailed
 from rate_my_books.metadata import read_embedded_isbn
-from rate_my_books.openlibrary import OpenLibraryBook, OpenLibraryError, find_work
+from rate_my_books.pipeline import Step, run_pipeline
 from rate_my_books.sources import list_dropbox_folder
-from rate_my_books.state import FoundFile, LibraryStore, PendingBook
+from rate_my_books.state import FoundFile, LibraryStore
+from rate_my_books.steps import (
+    ALL_STEPS,
+    GOODREADS,
+    GOOGLEBOOKS,
+    OPENLIBRARY,
+    PREFERENCE,
+    goodreads_step,
+    googlebooks_step,
+    openlibrary_step,
+)
 
-MAX_CONSECUTIVE_FAILURES = 5
 DROPBOX = 'dropbox'
 LOCAL = 'local'
-
-OPENLIBRARY = 'openlibrary'
-GOODREADS = 'goodreads'
-GOOGLEBOOKS = 'googlebooks'
-ALL_SOURCES = (OPENLIBRARY, GOODREADS, GOOGLEBOOKS)
-PREFERENCE = (GOODREADS, GOOGLEBOOKS, OPENLIBRARY)  # on equal rating counts
-
-Lookup = Callable[[str, str | None, str | None], Found | None]
-WorkLookup = Callable[[str, str | None, str | None], OpenLibraryBook | None]
+ALL_SOURCES = ALL_STEPS
 
 
 @dataclass(frozen=True)
@@ -51,18 +48,7 @@ class RatedBook:
     rating: float
     ratings_count: int
     source: str | None = None  # where the rating comes from ('goodreads', ...); older files have none
-
-
-@dataclass(frozen=True)
-class RunSummary:
-    rated: int = 0
-    identified: int = 0
-    merged: int = 0
-    failed: int = 0
-
-
-def _now() -> datetime:
-    return datetime.now(UTC)
+    genres: tuple[str, ...] = ()  # most supported first; older files have none
 
 
 def dropbox_files(client: dropbox.Dropbox, folder: str) -> list[FoundFile]:
@@ -92,137 +78,34 @@ def local_folder_key(folder: Path) -> str:
     return os.path.normcase(str(folder.resolve()))
 
 
-def _label(book: PendingBook) -> str:
-    return f'{book.title} - {book.author}' if book.author else book.title
+def build_steps(sources: Sequence[str], google_api_key: str | None) -> list[Step]:
+    """The declared pipeline: the chosen steps, in the order they run."""
+    steps = []
+    for name in ALL_STEPS:
+        if name not in sources:
+            continue
+        if name == OPENLIBRARY:
+            steps.append(openlibrary_step())
+        elif name == GOODREADS:
+            steps.append(goodreads_step())
+        elif name == GOOGLEBOOKS:
+            if google_api_key:
+                steps.append(googlebooks_step(GoogleBooks(google_api_key)))
+            else:
+                print('Leaving out Google Books: set GOOGLE_BOOKS_API_KEY to use it', file=sys.stderr)
+    return steps
 
 
-class _Streaks:
-    """Failures in a row per source; a source that keeps failing is left out for the rest of the run."""
-
-    def __init__(self, names: Sequence[str], limit: int) -> None:
-        self._count = dict.fromkeys(names, 0)
-        self._limit = limit
-
-    def off(self, name: str) -> bool:
-        return self._count[name] >= self._limit
-
-    def all_off(self) -> bool:
-        return all(self.off(name) for name in self._count)
-
-    def ok(self, name: str) -> None:
-        self._count[name] = 0
-
-    def failed(self, name: str) -> None:
-        self._count[name] += 1
-        if self.off(name):
-            print(
-                f'{name} failed {self._limit} times in a row; leaving it out for the rest of this run', file=sys.stderr
-            )
-
-
-def rate_books(
-    store: LibraryStore,
-    sources: Mapping[str, Lookup],
-    lookup_work: WorkLookup | None = find_work,
-    limit: int | None = None,
-    pause: float = 1.0,
-    clock: Callable[[], datetime] = _now,
-    max_failures: int = MAX_CONSECUTIVE_FAILURES,
-) -> RunSummary:
-    """Work through the pending books, saving every answer as it comes in.
-
-    With `lookup_work`, each book is looked up on Open Library once: the work id merges copies of one book, and its
-    rating counts as the `openlibrary` source. Then every source in `sources` that has not answered for the book yet
-    is asked. Once all have answered (found or not), the book takes the rating with the most ratings and gets its
-    `rating_extracted` timestamp; if one failed, the book stays pending and only that source is asked next run.
-    """
-    names = [*([OPENLIBRARY] if lookup_work else []), *sources]
-    pending = [b for b in store.pending() if b.needs_rating or (lookup_work and b.needs_identity)]
-    print(f'{store.count_books()} books, {len(pending)} to look up ({", ".join(names) or "no sources"})')
-    if limit and limit > 0 and len(pending) > limit:
-        print(f'Limiting to {limit} of them')
-        pending = pending[:limit]
-    streaks = _Streaks(names, max_failures)
-    rated = identified = merged = failed = 0
-    try:
-        for i, book in enumerate(pending, 1):
-            if streaks.all_off():
-                print('Every source keeps failing; stopping, run again later', file=sys.stderr)
-                break
-            progress = f'[{i}/{len(pending)}] {_label(book)}'
-            book_id, needs_rating, answered = book.id, book.needs_rating, set(book.answered)
-            complete = True
-
-            ask_open_library = book.needs_identity or (needs_rating and OPENLIBRARY not in answered)
-            if lookup_work is not None and ask_open_library:
-                if streaks.off(OPENLIBRARY):
-                    complete = False
-                else:
-                    try:
-                        work = lookup_work(book.title, book.author, book.isbn)
-                    except OpenLibraryError as e:
-                        print(f'{progress} - {e}', file=sys.stderr)
-                        streaks.failed(OPENLIBRARY)
-                        failed += 1
-                        complete = False
-                    else:
-                        streaks.ok(OPENLIBRARY)
-                        if book.needs_identity:
-                            identified += 1
-                            survivor = store.record_identity(book_id, work.work_key if work else None, clock())
-                            if survivor != book_id:
-                                merged += 1
-                                book_id, needs_rating = survivor, store.needs_rating(survivor)
-                                answered = set(store.answered(survivor))
-                                print(f'{progress} - same work as another book, merged')
-                        if needs_rating and OPENLIBRARY not in answered:
-                            rating = work.rating if work else None
-                            count = work.rating_count if work and rating is not None else None
-                            store.record_source_rating(book_id, OPENLIBRARY, rating, count, clock())
-                            answered.add(OPENLIBRARY)
-
-            if needs_rating:
-                for name, lookup in sources.items():
-                    if name in answered:
-                        continue
-                    if streaks.off(name):
-                        complete = False
-                        continue
-                    try:
-                        found = lookup(book.title, book.author, book.isbn)
-                    except LookupFailed as e:
-                        print(f'{progress} - {e}', file=sys.stderr)
-                        streaks.failed(name)
-                        failed += 1
-                        complete = False
-                        continue
-                    streaks.ok(name)
-                    rating, count = (found.rating, found.ratings_count) if found else (None, None)
-                    store.record_source_rating(book_id, name, rating, count, clock())
-                    answered.add(name)
-                if complete:
-                    chosen = store.finish_rating(book_id, clock(), PREFERENCE)
-                    rated += 1
-                    detail = (
-                        f'{chosen.rating:.2f} ({chosen.source}, {chosen.ratings_count} ratings)'
-                        if chosen.source
-                        else 'not found'
-                    )
-                    print(f'{progress} - {detail}')
-                else:
-                    store.record_failure(book_id, clock())
-                    print(f'{progress} - incomplete, the failed sources are asked again on the next run')
-            if i < len(pending):
-                time.sleep(pause)
-    except KeyboardInterrupt:
-        print('Interrupted; progress is saved, run again to resume', file=sys.stderr)
-    return RunSummary(rated=rated, identified=identified, merged=merged, failed=failed)
-
-
-def rated_books(store: LibraryStore) -> list[RatedBook]:
+def rated_books(store: LibraryStore, genre_map: GenreMap) -> list[RatedBook]:
+    tags = store.tags()
     return [
         RatedBook(
-            f'{r.title} - {r.author}' if r.author else r.title, r.path, r.rating, r.ratings_count, r.rating_source
+            f'{r.title} - {r.author}' if r.author else r.title,
+            r.path,
+            r.rating,
+            r.ratings_count,
+            r.rating_source,
+            genre_map.classify(tags.get(r.book_id, {})),
         )
         for r in store.rated()
     ]
@@ -236,18 +119,13 @@ def rate_library(
     limit: int | None = None,
     sources: Sequence[str] = ALL_SOURCES,
     google_api_key: str | None = None,
+    genre_map: GenreMap | None = None,
 ) -> list[RatedBook]:
-    """Sync the given folders into the state file, rate what is pending; returns every rated book."""
-    lookups: dict[str, Lookup] = {}
-    if GOODREADS in sources:
-        lookups[GOODREADS] = goodreads.lookup
-    if GOOGLEBOOKS in sources:
-        if google_api_key:
-            lookups[GOOGLEBOOKS] = GoogleBooks(google_api_key).lookup
-        else:
-            print('Leaving out Google Books: set GOOGLE_BOOKS_API_KEY to use it', file=sys.stderr)
+    """Sync the given folders into the state file, run the pending steps; returns every rated book."""
+    genre_map = genre_map or load_genre_map()
+    steps = build_steps(sources, google_api_key)
     with LibraryStore.open(state_path) as store:
-        now = _now()
+        now = datetime.now(UTC)
         if dropbox_folder is not None:
             files = dropbox_files(dropbox.Dropbox(access_token), dropbox_folder)
             synced = store.sync(DROPBOX, dropbox_folder_key(dropbox_folder), files, now)
@@ -258,12 +136,12 @@ def rate_library(
                 LOCAL, local_folder_key(local_folder), files, now, isbn_of=lambda f: read_embedded_isbn(Path(f.path))
             )
             print(f'{local_folder}: {len(files)} book files, {synced.new} new, {synced.removed} gone')
-        summary = rate_books(store, lookups, lookup_work=find_work if OPENLIBRARY in sources else None, limit=limit)
+        summary = run_pipeline(store, steps, limit=limit, preference=PREFERENCE, genres_of=genre_map.classify)
         print(
-            f'Rated {summary.rated}, identified {summary.identified}, merged {summary.merged}, '
+            f'Rated {summary.rated}, updated {summary.updated}, merged {summary.merged}, '
             f'{summary.failed} failed requests'
         )
-        return rated_books(store)
+        return rated_books(store, genre_map)
 
 
 def save_ratings(books: list[RatedBook], path: Path) -> None:
@@ -272,6 +150,13 @@ def save_ratings(books: list[RatedBook], path: Path) -> None:
 
 def load_ratings(path: Path) -> list[RatedBook]:
     return [
-        RatedBook(item['name'], item['path'], item['rating'], item['ratings_count'], item.get('source'))
+        RatedBook(
+            item['name'],
+            item['path'],
+            item['rating'],
+            item['ratings_count'],
+            item.get('source'),
+            tuple(item.get('genres') or ()),
+        )
         for item in json.loads(path.read_text(encoding='utf-8'))
     ]

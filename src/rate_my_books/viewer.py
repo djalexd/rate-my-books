@@ -34,10 +34,24 @@ def bayesian_rating(book: RatedBook, prior_mean: float, prior_weight: float = PR
     return (n * book.rating + prior_weight * prior_mean) / (n + prior_weight)
 
 
+def has_genre(book: RatedBook, genre: str) -> bool:
+    """Case-insensitive, and a part is enough: 'science' finds 'science fiction'."""
+    wanted = genre.strip().lower()
+    return any(wanted in g.lower() for g in book.genres)
+
+
 def ranked(
-    books: Sequence[RatedBook], prior_weight: float = PRIOR_WEIGHT, prior_mean: float | None = None
+    books: Sequence[RatedBook],
+    prior_weight: float = PRIOR_WEIGHT,
+    prior_mean: float | None = None,
+    genre: str | None = None,
 ) -> list[Ranked]:
-    """Books with a rating, best Bayesian average first; `prior_mean` defaults to the library mean."""
+    """Books with a rating (and the genre, when given), best Bayesian average first.
+
+    `prior_mean` defaults to the mean of the whole library, also when filtering by genre, so scores do not change
+    with the filter.
+    """
     mean = library_mean(books) if prior_mean is None else prior_mean
-    scored = [Ranked(b, bayesian_rating(b, mean, prior_weight)) for b in books if b.rating > 0]
+    chosen = [b for b in books if b.rating > 0 and (genre is None or has_genre(b, genre))]
+    scored = [Ranked(b, bayesian_rating(b, mean, prior_weight)) for b in chosen]
     return sorted(scored, key=lambda r: r.score, reverse=True)

@@ -11,7 +11,8 @@ Run everything with `uv run rate-my-books <command>` from the repo root. If the 
 | Command | Use it to | Needs |
 |---|---|---|
 | `rate --path <dropbox_path>` and/or `--local-path <dir>` | Look up ratings (Goodreads, Open Library, Google Books) for the library, store them in `ratings.json` | `ACCESS_TOKEN` (Dropbox only); network, slow but resumable (rerun to continue) |
-| `view` | Print the rated library, best first | `ratings.json` |
+| `view` (`--genre NAME`) | Print the rated library, best first, with genres | `ratings.json` |
+| `genres` | Books per genre, and the raw tags no genre covers yet | the state file `rate` writes |
 | `taste` | Recommend by overall taste (long-term) | `READLIST_DIR`, `ratings.json` |
 | `next` | Recommend based on recent reads (older reads decay, prefers adjacent books) | `READLIST_DIR`, `ratings.json` |
 | `add --title ...` | Record a finished book as a note in the read-list | `READLIST_DIR` |

@@ -97,12 +97,16 @@ def test_files_no_longer_listed_are_forgotten(store: LibraryStore) -> None:
     assert [r.title for r in store.rated()] == ['Dune']
 
 
-def test_pending_lists_books_missing_a_work_or_a_rating(store: LibraryStore) -> None:
+def test_pending_lists_books_some_step_has_not_answered_for(store: LibraryStore) -> None:
     store.sync('dropbox', '/b', [file('/b/Dune.mobi', 'Dune', 'Herbert'), file('/b/Emma.mobi', 'Emma')], T0)
     dune = book_of(store, '/b/dune.mobi')
     rate_as(store, dune, 4.3, 100)
-    store.record_identity(dune, '/works/OL1W', T0)
-    assert [b.title for b in store.pending()] == ['Emma']
+    assert [b.title for b in store.pending(['goodreads'])] == ['Emma']
+    pending = store.pending(['goodreads', 'openlibrary'])  # a step added later: rated books are pending again
+    assert [(b.title, b.answered, b.rated) for b in pending] == [
+        ('Dune', frozenset({'goodreads'}), True),
+        ('Emma', frozenset(), False),
+    ]
 
 
 def test_same_work_merges_into_the_rated_book(store: LibraryStore) -> None:
@@ -118,7 +122,7 @@ def test_same_work_merges_into_the_rated_book(store: LibraryStore) -> None:
     assert book_of(store, '/b/dune.mobi') == duna
     assert store.identifiers(duna) == {ISBN: '9780441013593', OL_WORK: '/works/OL893415W'}
     assert store.count_books() == 1
-    assert store.pending() == []
+    assert store.pending(['goodreads']) == []
 
 
 def test_the_source_with_most_ratings_wins(store: LibraryStore) -> None:
@@ -164,15 +168,53 @@ def test_a_version_2_state_file_is_upgraded(tmp_path: Path) -> None:
         store.record_identity(book_of(store, '/b/dune.mobi'), '/works/OL1W', T0)
     with sqlite3.connect(path) as db:  # turn it back into a version 2 file with a scraped rating
         db.executescript(
-            'DROP TABLE ratings; ALTER TABLE books DROP COLUMN rating_source; '
+            'DROP TABLE ratings; DROP TABLE tags; ALTER TABLE books DROP COLUMN rating_source; '
             "UPDATE books SET rating = 0, ratings_count = 0, rating_extracted = '2026-12-10T12:00:00+00:00'; "
             'PRAGMA user_version = 2;'
         )
     with LibraryStore.open(path) as store:
         assert store.rated() == []  # the scraped rating is dropped...
-        pending = store.pending()
-        assert [(b.title, b.needs_rating, b.needs_identity) for b in pending] == [('Dune', True, False)]
+        pending = store.pending(['openlibrary'])
+        assert [(b.title, b.rated) for b in pending] == [('Dune', False)]
         assert store.identifiers(pending[0].id) == {OL_WORK: '/works/OL1W'}  # ...files and identifiers are kept
+
+
+def test_a_version_3_state_file_is_upgraded(tmp_path: Path) -> None:
+    path = tmp_path / 'state.sqlite'
+    with LibraryStore.open(path) as store:
+        store.sync('dropbox', '/b', [file('/b/Dune.mobi', 'Dune', 'Herbert')], T0)
+        dune = book_of(store, '/b/dune.mobi')
+        store.record_source_rating(dune, 'openlibrary', 4.1, 300, T0)
+        rate_as(store, dune, 4.27, 1000)
+    with sqlite3.connect(path) as db:  # a version 3 file: no tags yet
+        db.executescript('DROP TABLE tags; PRAGMA user_version = 3;')
+    with LibraryStore.open(path) as store:
+        assert [(r.rating, r.rating_source) for r in store.rated()] == [(4.27, 'goodreads')]  # the rating is kept
+        pending = store.pending(['openlibrary', 'goodreads'])
+        assert [b.answered for b in pending] == [frozenset({'goodreads'})]  # Open Library runs again, for subjects
+        assert store.tags() == {}
+
+
+def test_tags_are_kept_per_step_and_replaced_with_its_next_answer(store: LibraryStore) -> None:
+    store.sync('dropbox', '/b', [file('/b/Dune.mobi', 'Dune', 'Herbert')], T0)
+    dune = book_of(store, '/b/dune.mobi')
+    store.record_source_rating(dune, 'googlebooks', None, None, T0, {'googlebooks': ['Fiction / Science Fiction']})
+    store.record_source_rating(
+        dune, 'openlibrary', None, None, T0, {'openlibrary': ['Dune (Imaginary place)'], 'openlibrary:author': ['x']}
+    )
+    store.record_source_rating(dune, 'openlibrary', 4.1, 9, T1, {'openlibrary': ['Science Fiction']})
+    assert store.book_tags(dune) == {'googlebooks': ['fiction / science fiction'], 'openlibrary': ['science fiction']}
+    assert store.tags() == {dune: store.book_tags(dune)}
+
+
+def test_merging_moves_tags(store: LibraryStore) -> None:
+    store.sync('dropbox', '/b', [file('/b/Dune.mobi', 'Dune', 'Frank Herbert')], T0)
+    store.sync('local', 'd:/b', [file('D:/b/Duna.epub', 'Duna', 'Frank Herbert')], T0)
+    dune, duna = book_of(store, '/b/dune.mobi'), book_of(store, 'd:/b/duna.epub')
+    store.record_source_rating(duna, 'googlebooks', None, None, T0, {'googlebooks': ['science fiction']})
+    store.record_identity(dune, '/works/OL1W', T0)
+    store.record_identity(duna, '/works/OL1W', T0)
+    assert store.book_tags(dune) == {'googlebooks': ['science fiction']}
 
 
 def test_an_older_state_file_is_refused(tmp_path: Path) -> None:
