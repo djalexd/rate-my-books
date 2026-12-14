@@ -78,6 +78,30 @@ State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organiz
   when all of them are. Progress is saved per book, so Ctrl+C keeps what was done. `ratings.json` only lists books with a timestamp. `--limit N` handles at most N pending books, so
   `rate --limit 50` can be run repeatedly.
 
+### normalize file names
+```
+uv run rate-my-books normalize --local-path ~/Books           # prints the plan, renames nothing
+uv run rate-my-books normalize --local-path ~/Books --apply   # renames
+```
+Renames the book files of a local folder (a Dropbox-synced one renames them in Dropbox too) to
+`Author - Title [lang].ext`, e.g. `Garadina din Rama - Arthur C. Clarke;Gentry Lee.mobi` becomes
+`Arthur C. Clarke & Gentry Lee - Garadina din Rama [ro].mobi`.
+
+- **Title and author** come from the file name, tidied (underscores, `2- X`, ALL CAPS, `;` between authors). The
+  title embedded in the file wins when it is the full version of a name that was cut off, or the same title with
+  accents; when it says something else, the plan only shows it. A file name without an author (`pg2356.mobi`) takes
+  title and author from the metadata. `--lookup` also corrects close misspellings (`Garadina` -> `Grădina`) from
+  Goodreads, for a book by the same author with the same numbers (one or two requests per book, about a second each).
+- **Language** (ISO 639-1) is detected from the book's own text (EPUB, MOBI and AZW3; en, ro, fr, es, de, it), else
+  taken from its metadata, else guessed from the title, else `--default-language`. A file whose language stays
+  unknown (a PDF has no text to read) is left alone and listed with `!`: rename it by hand or pass
+  `--default-language`.
+
+The language tag marks the new order, so `rate` and `import` read `Author - Title [xx]` author first and every
+other name title first. Files already named this way are not read again, a name another file has is never taken,
+and `rate` matches the renamed files to the books it already rated. Notes in the read-list keep their old
+`dropbox_path`.
+
 ## 2. keep a read-list
 One markdown note per book, anywhere under an Obsidian directory. A note is a book when its frontmatter has a `title`:
 

@@ -2,11 +2,15 @@ import re
 import unicodedata
 
 
+def strip_accents(text: str) -> str:
+    """'Grădina' -> 'Gradina'; everything else is kept."""
+    decomposed = unicodedata.normalize('NFKD', text)
+    return unicodedata.normalize('NFC', ''.join(c for c in decomposed if not unicodedata.combining(c)))
+
+
 def normalize(text: str) -> str:
     """Lowercase, strip accents and punctuation, collapse whitespace."""
-    decomposed = unicodedata.normalize('NFKD', text)
-    stripped = ''.join(c for c in decomposed if not unicodedata.combining(c))
-    return re.sub(r'\s+', ' ', re.sub(r'[^\w\s]', ' ', stripped.lower())).strip()
+    return re.sub(r'\s+', ' ', re.sub(r'[^\w\s]', ' ', strip_accents(text).lower())).strip()
 
 
 def split_title_author(name: str) -> tuple[str, str | None]:

@@ -5,6 +5,9 @@ File names are normalized into a title and an author, and the note keeps the Dro
     Dune - Frank Herbert.mobi              -> Dune / Frank Herbert
     Abatia 2 - Blestemul Abatiei - Dan Dobos.mobi -> Abatia 2 - Blestemul Abatiei / Dan Dobos
     Inferno_Brown_Dan.pdf                  -> Inferno / Dan Brown   (Title_Surname_Name)
+    Frank Herbert - Dune [en].mobi         -> Dune / Frank Herbert  (as `normalize` names them: author first)
+
+A name ending in a language tag (`[en]`, `[ro]`) is author first; any other is title first.
 """
 
 import re
@@ -19,6 +22,8 @@ from rate_my_books.text import split_title_author
 
 BOOK_EXTENSIONS = frozenset({'.mobi', '.epub', '.azw3', '.pdf'})
 _UNDERSCORE_NAME = re.compile(r'^(?P<title>.+?)_(?P<surname>[^_]+)_(?P<name>[^_]+)$')
+# 'Author - Title [en]' or 'Title [en]'; the author is whatever comes before the first ' - '
+NORMALIZED_NAME = re.compile(r'^(?:(?P<author>.+?) - )?(?P<title>.+?)\s*\[(?P<language>[a-z]{2})\]$')
 
 
 @dataclass(frozen=True)
@@ -26,6 +31,7 @@ class ImportedBook:
     title: str
     author: str | None
     dropbox_path: str
+    language: str | None = None  # from a normalized name's tag
 
 
 def _clean(text: str) -> str:
@@ -38,6 +44,15 @@ def parse_book_file(dropbox_path: str) -> ImportedBook | None:
     if path.suffix.lower() not in BOOK_EXTENSIONS:
         return None
     stem = path.stem
+    normalized = NORMALIZED_NAME.match(stem.strip())
+    if normalized:
+        named_author = normalized['author']
+        return ImportedBook(
+            _clean(normalized['title']),
+            _clean(named_author) if named_author else None,
+            dropbox_path,
+            normalized['language'],
+        )
     match = _UNDERSCORE_NAME.match(stem) if ' - ' not in stem else None
     author: str | None
     if match:

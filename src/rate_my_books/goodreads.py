@@ -51,7 +51,7 @@ def search(query: str) -> list[Hit]:
     return [_hit(item) for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
-def _queries(title: str, author: str | None) -> list[str]:
+def search_queries(title: str, author: str | None) -> list[str]:
     """Title and author, then title and surname: the search finds nothing for a long form of a name
     ("Feodor Mihailovici Dostoievski") that it finds for the surname alone."""
     if not author:
@@ -66,7 +66,7 @@ def lookup(title: str, author: str | None, isbn: str | None) -> Found | None:
         found = best_hit(search(isbn), title, author, exact=True)
         if found:
             return found
-    for query in _queries(title, author):
+    for query in search_queries(title, author):
         found = best_hit(search(query), title, author)
         if found:
             return found
