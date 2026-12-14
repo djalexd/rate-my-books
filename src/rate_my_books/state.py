@@ -191,8 +191,29 @@ def match_key(title: str, author: str | None) -> str:
     return f'{normalize(title)}|{normalize(author or "")}'
 
 
+_ROMAN = re.compile(r'(?=[ivxl])l?x{0,3}(ix|iv|v?i{0,3})')
+_ROMAN_VALUES = {'i': 1, 'v': 5, 'x': 10, 'l': 50}
+_VOLUME_WORDS = frozenset({'vol', 'volum', 'volumul', 'partea', 'cartea', 'tomul', 'part', 'book', 'volume'})
+
+
+def _roman(token: str) -> int | None:
+    if not _ROMAN.fullmatch(token):
+        return None
+    values = [_ROMAN_VALUES[c] for c in token]
+    return sum(-v if i + 1 < len(values) and v < values[i + 1] else v for i, v in enumerate(values))
+
+
 def _numbers(text: str) -> list[str]:
-    return re.findall(r'\d+', text)
+    """The numbers in a normalized title, Roman ones too ('winnetou vol ii' -> ['2']). A one-letter Roman numeral
+    ('i', 'v', also a Romanian word) only counts after a word like 'vol' or at the end."""
+    tokens = text.split()
+    numbers = []
+    for i, token in enumerate(tokens):
+        if token.isdigit():
+            numbers.append(str(int(token)))
+        elif (value := _roman(token)) and (len(token) > 1 or i == len(tokens) - 1 or tokens[i - 1] in _VOLUME_WORDS):
+            numbers.append(str(value))
+    return numbers
 
 
 def _stamp(at: datetime) -> str:
@@ -351,6 +372,29 @@ class LibraryStore:
         self._db.execute(
             'UPDATE locations SET confirmed_name = ? WHERE source = ? AND path_key = ?', (name, source, path_key)
         )
+        self._db.commit()
+
+    def split_location(self, source: str, path_key: str, title: str, author: str | None) -> int:
+        """The file is another book than the one it was matched to: give it its own (an existing book with the same
+        title and author, else a new unrated one, which the next `rate` rates). Returns the book's id."""
+        key = match_key(title, author)
+        found = self._db.execute('SELECT id FROM books WHERE match_key = ?', (key,)).fetchone()
+        if found:
+            book_id = int(found[0])
+        else:
+            cursor = self._db.execute(
+                'INSERT INTO books (title, author, match_key) VALUES (?, ?, ?)', (title, author, key)
+            )
+            book_id = int(cursor.lastrowid or 0)
+        self._db.execute(
+            'UPDATE locations SET book_id = ? WHERE source = ? AND path_key = ?', (book_id, source, path_key)
+        )
+        self._db.commit()
+        return book_id
+
+    def forget_location(self, source: str, path_key: str) -> None:
+        """The file was moved out of its folder."""
+        self._db.execute('DELETE FROM locations WHERE source = ? AND path_key = ?', (source, path_key))
         self._db.commit()
 
     def move_location(self, source: str, path_key: str, new_path_key: str, new_path: str) -> None:

@@ -11,6 +11,7 @@ rate-my-books add --title ... --author ... --rating 4     # record a finished bo
 rate-my-books import --path /books/Read --dry-run         # read-list notes from a Dropbox folder
 rate-my-books normalize --local-path ~/Books             # rename to "Author - Title [en].mobi" (--apply to do it)
 rate-my-books check --local-path ~/Books                 # file names, languages and state agree? fix them
+rate-my-books duplicates --local-path ~/Books            # compare the text of copies of one book, keep one
 """
 
 import argparse
@@ -23,6 +24,7 @@ from pathlib import Path
 
 from rate_my_books import goodreads
 from rate_my_books.consistency import QUIT, SKIP, Issue, check_files
+from rate_my_books.duplicates import DUPLICATES_FOLDER, DuplicateError, Group, candidates, keep_only, load_group, split
 from rate_my_books.genres import DEFAULT_MAP_PATH, GenreMap, load_genre_map
 from rate_my_books.importer import import_books, list_books
 from rate_my_books.language import language_code
@@ -179,6 +181,14 @@ def _build_parser() -> argparse.ArgumentParser:
     check.add_argument('--local-path', type=Path, required=True, help='local folder with the books')
     check.add_argument('--state', type=Path, default=DEFAULT_STATE_PATH, help='the state file `rate` writes')
     check.add_argument('--report', action='store_true', help='only list the problems, ask nothing')
+
+    dup = sub.add_parser(
+        'duplicates',
+        help='compare the text of the files held as one book in one language; keep one copy or split them apart',
+    )
+    dup.add_argument('--local-path', type=Path, required=True, help='local folder with the books')
+    dup.add_argument('--state', type=Path, default=DEFAULT_STATE_PATH, help='the state file `rate` writes')
+    dup.add_argument('--report', action='store_true', help='only compare, ask nothing')
     return parser
 
 
@@ -234,6 +244,72 @@ def _ask(issue: Issue) -> str:
             return QUIT
         if answer == QUIT or answer.rstrip('*') in keys:
             return answer
+
+
+def _choose(options: dict[str, str]) -> str:
+    for key, label in options.items():
+        print(f'    {key}) {label}')
+    print(f'    {SKIP}) skip   {QUIT}) quit')
+    while True:
+        try:
+            answer = input('  > ').strip().lower()
+        except EOFError:
+            return QUIT
+        if answer in options or answer in (SKIP, QUIT):
+            return answer
+
+
+def _print_group(group: Group) -> dict[int, str]:
+    labels = {id(c): chr(ord('a') + i) for i, c in enumerate(group.copies)}
+    print(f'\n{len(group.copies)} files held as one book, in [{group.language or "?"}]')
+    for copy in group.copies:
+        print(f'  {labels[id(copy)].upper()}  {copy.path.name}\n       {copy.describe()}')
+    for cmp in group.comparisons:
+        a, b = labels[id(cmp.a)].upper(), labels[id(cmp.b)].upper()
+        print(f'  {a}-{b}: {cmp.verdict.replace("the first", a).replace("the second", b)}')
+        if not cmp.different:
+            for side, samples in ((a, cmp.only_in_a), (b, cmp.only_in_b)):
+                for sample in samples:
+                    print(f'       only in {side}: {sample}')
+    return labels
+
+
+def _duplicates(folder: Path, state: Path, report_only: bool) -> int:
+    if not folder.is_dir():
+        print(f'Local folder does not exist: {folder}', file=sys.stderr)
+        return 1
+    interactive = not report_only and sys.stdin.isatty()
+    found = split_off = moved = 0
+    with LibraryStore.open(state) as store:
+        sync_local(store, folder, datetime.now(UTC))
+        for records in candidates(store, local_folder_key(folder)):
+            group = load_group(records)
+            labels = _print_group(group)
+            found += 1
+            if not interactive:
+                continue
+            answers = []
+            if group.splittable:
+                answers.append(_choose({'1': 'they are different books: split them apart in the state'}))
+                if answers[-1] == '1':
+                    split_off += split(store, group)
+            for cluster in (c for c in group.clusters if len(c) > 1):
+                if QUIT in answers:
+                    break
+                names = ', '.join(labels[id(c)].upper() for c in cluster)
+                print(f'  {names} are one text: keep which? (the others go to {DUPLICATES_FOLDER}/)')
+                answers.append(_choose({labels[id(c)]: f'keep {labels[id(c)].upper()}' for c in cluster}))
+                keep = next((c for c in cluster if labels[id(c)] == answers[-1]), None)
+                try:
+                    moved += len(keep_only(store, keep, cluster)) if keep else 0
+                except DuplicateError as e:
+                    print(f'  could not do it: {e}', file=sys.stderr)
+            if QUIT in answers:
+                break
+    print(f'\n{found} books with more than one file in one language: {split_off} split off, {moved} moved aside')
+    if not interactive and found:
+        print('Run it in a terminal without --report to keep one copy or split them')
+    return 0
 
 
 def _check(folder: Path, state: Path, report_only: bool) -> int:
@@ -349,6 +425,13 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
 
     if args.command == 'normalize':
         return _normalize(args.local_path.expanduser(), args.apply, args.default_language, args.lookup, args.state)
+
+    if args.command == 'duplicates':
+        try:
+            return _duplicates(args.local_path.expanduser(), args.state, args.report)
+        except StateError as e:
+            print(e, file=sys.stderr)
+            return 1
 
     if args.command == 'check':
         try:

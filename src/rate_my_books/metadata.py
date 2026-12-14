@@ -90,7 +90,7 @@ def read_embedded_isbn(path: Path) -> str | None:
 
 _DC = '{http://purl.org/dc/elements/1.1/}'
 _OPF = '{http://www.idpf.org/2007/opf}'
-_EXTH_AUTHOR, _EXTH_TITLE, _EXTH_LANGUAGE = 100, 503, 524
+_EXTH_AUTHOR, _EXTH_PUBLISHER, _EXTH_DATE, _EXTH_CONTRIBUTOR, _EXTH_TITLE, _EXTH_LANGUAGE = 100, 101, 106, 108, 503, 524
 _MOBI_READ_BYTES = 2 * 1024 * 1024
 _TEXT_RECORDS = 12  # ~50 KB of text: plenty to tell the language
 _EPUB_TEXT_CHARS = 50_000
@@ -104,13 +104,16 @@ class BookInfo:
     authors: tuple[str, ...] = ()
     language: str | None = None  # as written in the metadata ('en', 'rum', 'en-US')
     text: str = ''  # the start of the book, without markup
+    publisher: str | None = None
+    date: str | None = None  # as written ('2011-02-04T23:00:00+00:00')
+    producer: str | None = None  # the software that made the file ('calibre (0.7.40) [http://...]')
 
 
 def _plain(markup: str) -> str:
     return re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', markup))).strip()
 
 
-def _epub_info(path: Path) -> BookInfo:
+def _epub_info(path: Path, max_chars: int | None = _EPUB_TEXT_CHARS) -> BookInfo:
     with zipfile.ZipFile(path) as archive:
         container = ET.fromstring(archive.read('META-INF/container.xml'))
         rootfile = container.find(f'.//{_CONTAINER_NS}rootfile')
@@ -121,6 +124,9 @@ def _epub_info(path: Path) -> BookInfo:
         title = next((el.text.strip() for el in package.iter(f'{_DC}title') if el.text and el.text.strip()), None)
         authors = tuple(el.text.strip() for el in package.iter(f'{_DC}creator') if el.text and el.text.strip())
         language = next((el.text.strip() for el in package.iter(f'{_DC}language') if el.text), None)
+        publisher = next((el.text.strip() for el in package.iter(f'{_DC}publisher') if el.text), None)
+        date = next((el.text.strip() for el in package.iter(f'{_DC}date') if el.text), None)
+        producer = next((el.text.strip() for el in package.iter(f'{_DC}contributor') if el.text), None)
         hrefs = {item.get('id'): item.get('href') for item in package.iter(f'{_OPF}item')}
         base = PurePosixPath(opf_path).parent
         names = set(archive.namelist())
@@ -131,9 +137,9 @@ def _epub_info(path: Path) -> BookInfo:
             if name is None or name not in names:
                 continue
             text += ' ' + _plain(archive.read(name).decode('utf-8', 'ignore'))
-            if len(text) >= _EPUB_TEXT_CHARS:
+            if max_chars is not None and len(text) >= max_chars:
                 break
-    return BookInfo(title, authors, language, text.strip())
+    return BookInfo(title, authors, language, text.strip(), publisher, date, producer)
 
 
 def palmdoc_decompress(data: bytes) -> bytes:
@@ -165,8 +171,33 @@ def _u16(data: bytes, offset: int) -> int:
     return int.from_bytes(data[offset : offset + 2], 'big')
 
 
-def _mobi_text(data: bytes) -> str:
-    """The first text records, decompressed and without markup; '' for HUFF/CDIC compression or a short read."""
+def _trailing_size(record: bytes, extra_flags: int) -> int:
+    """How many bytes at the end of a text record are trailing entries (indexing data, not text)."""
+
+    def entry_size(end: int) -> int:  # a backward-encoded variable-width integer ending at `end`
+        size, shift = 0, 0
+        for pos in range(end - 1, max(end - 4, 0) - 1, -1):
+            byte = record[pos]
+            size |= (byte & 0x7F) << shift
+            shift += 7
+            if byte & 0x80:
+                break
+        return size
+
+    size = 0
+    flags = extra_flags >> 1
+    while flags:
+        if flags & 1:
+            size += entry_size(len(record) - size)
+        flags >>= 1
+    if extra_flags & 1 and len(record) > size:  # multibyte characters cut at the record's end
+        size += (record[len(record) - size - 1] & 0x3) + 1
+    return min(size, len(record))
+
+
+def _mobi_text(data: bytes, max_records: int | None = _TEXT_RECORDS) -> str:
+    """The text records (the first `max_records`, or all), decompressed and without markup; '' for HUFF/CDIC
+    compression or a short read."""
     record_count = _u16(data, 76)
     if record_count < 2:
         return ''
@@ -175,18 +206,40 @@ def _mobi_text(data: bytes) -> str:
         return _u32(data, 78 + 8 * k)
 
     record0 = offset(0)
+    mobi = record0 + 16
     compression, text_records = _u16(data, record0), _u16(data, record0 + 8)
     if compression not in (1, 2):
         return ''
-    encoding = 'utf-8' if _u32(data, record0 + 16 + 0x0C) == 65001 else 'cp1252'
+    is_mobi = data[mobi : mobi + 4] == b'MOBI'
+    encoding = 'utf-8' if is_mobi and _u32(data, mobi + 0x0C) == 65001 else 'cp1252'
+    # offsets in record 0 (0xF2 is the MOBI header's 0xE2), present when the MOBI header is long enough
+    extra_flags = _u16(data, record0 + 0xF2) if is_mobi and _u32(data, mobi + 4) >= 0xE4 else 0
+    last = (
+        min(text_records, record_count - 1) if max_records is None else min(text_records, max_records, record_count - 1)
+    )
     chunks = []
-    for k in range(1, min(text_records, _TEXT_RECORDS, record_count - 1) + 1):
+    for k in range(1, last + 1):
         start, end = offset(k), offset(k + 1)
         if end > len(data) or end <= start:
             break
         chunk = data[start:end]
+        chunk = chunk[: len(chunk) - _trailing_size(chunk, extra_flags)]
         chunks.append(palmdoc_decompress(chunk) if compression == 2 else chunk)
     return _plain(b''.join(chunks).decode(encoding, 'ignore'))
+
+
+def read_full_text(path: Path) -> str:
+    """The whole text of a local MOBI/AZW3 or EPUB, without markup; '' for other formats or unreadable files."""
+    suffix = path.suffix.lower()
+    try:
+        if suffix in ('.mobi', '.azw3', '.azw'):
+            data = path.read_bytes()
+            return _mobi_text(data, None) if data[60:68] in (b'BOOKMOBI', b'TEXtREAd') else ''
+        if suffix == '.epub':
+            return _epub_info(path, max_chars=None).text
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile, ET.ParseError):
+        pass
+    return ''
 
 
 def _mobi_info(path: Path) -> BookInfo:
@@ -200,8 +253,19 @@ def _mobi_info(path: Path) -> BookInfo:
         return [v.decode('utf-8', 'ignore').strip() for k, v in records if k == kind and v.strip()]
 
     title = next(iter(values(_EXTH_TITLE)), None) or _mobi_full_name(data)
-    language = next(iter(values(_EXTH_LANGUAGE)), None)
-    return BookInfo(title, tuple(values(_EXTH_AUTHOR)), language, _mobi_text(data))
+
+    def first(kind: int) -> str | None:
+        return next(iter(values(kind)), None)
+
+    return BookInfo(
+        title,
+        tuple(values(_EXTH_AUTHOR)),
+        first(_EXTH_LANGUAGE),
+        _mobi_text(data),
+        first(_EXTH_PUBLISHER),
+        first(_EXTH_DATE),
+        first(_EXTH_CONTRIBUTOR),
+    )
 
 
 def _mobi_full_name(data: bytes) -> str | None:
