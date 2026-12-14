@@ -25,7 +25,7 @@ from rapidfuzz import fuzz
 
 from rate_my_books.goodreads import search_queries
 from rate_my_books.importer import BOOK_EXTENSIONS, parse_book_file
-from rate_my_books.language import detect_language, guess_title_language, language_code
+from rate_my_books.language import book_language
 from rate_my_books.lookup import Hit, LookupFailed
 from rate_my_books.metadata import BookInfo, read_book_info
 from rate_my_books.text import normalize, strip_accents
@@ -126,17 +126,22 @@ def corrected_title(title: str, author: str, search: Search) -> str | None:
 
 
 def _language(info: BookInfo, title: str, default: str | None) -> tuple[str | None, str]:
-    if found := detect_language(info.text):
-        return found, 'text'
-    if found := language_code(info.language):
-        return found, 'metadata'
-    if found := guess_title_language(title):
-        return found, 'title'
-    return default, 'default'
+    found, how = book_language(info.text, info.language, title)
+    return (found, how) if found and how else (default, 'default')
 
 
 def target_name(author: str | None, title: str, language: str, suffix: str) -> str:
     return f'{f"{author} - " if author else ""}{title} [{language}]{suffix.lower()}'
+
+
+def plan_rename(
+    path: Path,
+    *,
+    language: str | None = None,
+    read_info: Callable[[Path], BookInfo] | None = None,
+) -> Rename:
+    """The rename of one file, as `normalize` would do it; `language` (e.g. from the state) wins over detection."""
+    return _plan_one(path, None, None, read_info or read_book_info, language)[0]
 
 
 def _plan_one(
@@ -144,6 +149,7 @@ def _plan_one(
     default_language: str | None,
     search: Search | None,
     read_info: Callable[[Path], BookInfo],
+    known_language: str | None = None,
 ) -> tuple[Rename, bool]:
     """The rename for one file, and whether it was looked up with `search`."""
     book = parse_book_file(path.name)
@@ -183,7 +189,7 @@ def _plan_one(
 
     if not title:
         return Rename(path, None, (*notes, 'no title left after cleaning')), looked_up
-    language, how = _language(info, title, default_language)
+    language, how = (known_language, 'text') if known_language else _language(info, title, default_language)
     if language is None:
         return Rename(path, None, (*notes, 'language unknown: pass --default-language')), looked_up
     if how != 'text':

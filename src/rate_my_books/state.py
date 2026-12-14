@@ -6,6 +6,9 @@ genre tags it found in *tags*; the book takes the rating with the most ratings. 
 path or a local path), so a book that is both in Dropbox and on disk is rated once. A new file is matched to a book by
 ISBN, then by normalized title and author, then by a close title (same numbers, compatible author). Open Library
 work ids are recorded as *identifiers*; two books that turn out to share one are merged.
+
+Languages belong to files, not books (one book may be there in English and in Romanian): a location keeps the
+language detected from the file (a cache, filled in once per file) and the one the user confirmed with `check`.
 """
 
 import re
@@ -21,7 +24,7 @@ from rapidfuzz import fuzz, process
 from rate_my_books.text import normalize
 
 DEFAULT_STATE_PATH = Path('.cache/state.sqlite')
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 TITLE_MATCH = 90  # fuzz.ratio of normalized titles
 AUTHOR_MATCH = 85  # fuzz.token_sort_ratio of normalized authors ("Brown Dan" == "Dan Brown")
 
@@ -46,6 +49,14 @@ CREATE TABLE tags (
     tag     TEXT NOT NULL,                  -- as the source wrote it, lowercased; genres.py maps it to a genre
     PRIMARY KEY (book_id, source, tag)
 );
+"""
+
+# v4 -> v5: the language of each file.
+_UPGRADE_FROM_4 = """
+ALTER TABLE locations ADD COLUMN detected_language TEXT;
+ALTER TABLE locations ADD COLUMN detected_by TEXT;
+ALTER TABLE locations ADD COLUMN confirmed_language TEXT;
+ALTER TABLE locations ADD COLUMN confirmed_name TEXT;
 """
 
 # v3 -> v4: genre tags. The Open Library step ran without keeping its subjects, so its answers are dropped and it
@@ -94,6 +105,10 @@ CREATE TABLE locations (
     folder_key TEXT NOT NULL,               -- the listed folder, to notice files that were removed
     book_id    INTEGER NOT NULL REFERENCES books (id),
     seen_at    TEXT NOT NULL,
+    detected_language  TEXT,                -- ISO 639-1; NULL: not looked at yet, '': could not tell
+    detected_by        TEXT,                -- 'text', 'metadata' or 'title'
+    confirmed_language TEXT,                -- what the user said in `check`; wins over the others
+    confirmed_name     TEXT,                -- a file name the user kept in `check`, though `normalize` differs
     PRIMARY KEY (source, path_key)
 );
 CREATE INDEX locations_book ON locations (book_id);
@@ -102,6 +117,9 @@ CREATE INDEX identifiers_book ON identifiers (book_id);
     + _RATINGS_SCHEMA
     + _TAGS_SCHEMA
 )
+
+
+_UPGRADES = {2: _UPGRADE_FROM_2, 3: _UPGRADE_FROM_3, 4: _UPGRADE_FROM_4}  # from version n to n + 1
 
 
 class StateError(Exception):
@@ -150,6 +168,20 @@ class Chosen:
 
 
 @dataclass(frozen=True)
+class FileRecord:
+    """What the state knows about one file: its book, its language, a name the user kept."""
+
+    source: str
+    path_key: str
+    path: str
+    book_id: int
+    detected: str | None  # None: not looked at yet; '': could not tell
+    detected_by: str | None
+    confirmed: str | None
+    confirmed_name: str | None = None
+
+
+@dataclass(frozen=True)
 class SyncResult:
     new: int
     removed: int
@@ -182,8 +214,8 @@ class LibraryStore:
                 if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'books'").fetchone():
                     raise StateError(f'{path} was written by an older version; delete it to start over')
                 connection.executescript(_SCHEMA + f'PRAGMA user_version = {SCHEMA_VERSION};')
-            elif version in (2, 3):
-                upgrade = (_UPGRADE_FROM_2 + _TAGS_SCHEMA) if version == 2 else _UPGRADE_FROM_3
+            elif version in _UPGRADES:
+                upgrade = ''.join(_UPGRADES[v] for v in range(version, SCHEMA_VERSION))
                 connection.executescript('BEGIN;' + upgrade + f'PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;')
             elif version != SCHEMA_VERSION:
                 raise StateError(f'{path} has schema version {version}, expected {SCHEMA_VERSION}')
@@ -287,6 +319,47 @@ class LibraryStore:
         )
         self._db.commit()
         return SyncResult(new=new, removed=len(gone))
+
+    # --- files: languages and names -----------------------------------------------------------------------------------
+
+    def files(self, source: str | None = None, folder_key: str | None = None) -> list[FileRecord]:
+        """Every file (of a source, of a listed folder), ordered by path."""
+        query = (
+            'SELECT source, path_key, path, book_id, detected_language, detected_by, confirmed_language, '
+            'confirmed_name '
+            'FROM locations WHERE (? IS NULL OR source = ?) AND (? IS NULL OR folder_key = ?) ORDER BY path'
+        )
+        rows = self._db.execute(query, (source, source, folder_key, folder_key))
+        return [FileRecord(r[0], r[1], r[2], int(r[3]), r[4], r[5], r[6], r[7]) for r in rows]
+
+    def record_detected_language(self, source: str, path_key: str, language: str | None, by: str | None) -> None:
+        """Cache what detection said about a file; `language` None means it could not tell."""
+        self._db.execute(
+            'UPDATE locations SET detected_language = ?, detected_by = ? WHERE source = ? AND path_key = ?',
+            (language or '', by if language else None, source, path_key),
+        )
+        self._db.commit()
+
+    def confirm_language(self, source: str, path_key: str, language: str) -> None:
+        self._db.execute(
+            'UPDATE locations SET confirmed_language = ? WHERE source = ? AND path_key = ?',
+            (language, source, path_key),
+        )
+        self._db.commit()
+
+    def confirm_name(self, source: str, path_key: str, name: str) -> None:
+        self._db.execute(
+            'UPDATE locations SET confirmed_name = ? WHERE source = ? AND path_key = ?', (name, source, path_key)
+        )
+        self._db.commit()
+
+    def move_location(self, source: str, path_key: str, new_path_key: str, new_path: str) -> None:
+        """A file was renamed: keep its book, detected and confirmed language under the new name."""
+        self._db.execute(
+            'UPDATE locations SET path_key = ?, path = ? WHERE source = ? AND path_key = ?',
+            (new_path_key, new_path, source, path_key),
+        )
+        self._db.commit()
 
     # --- work to do -------------------------------------------------------------------------------------------
 

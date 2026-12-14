@@ -87,6 +87,20 @@ def detect_language(text: str, min_hits: int = MIN_HITS, margin: float = MARGIN)
     return ranked[0][0] if ranked[0][1] >= margin * runner_up else None
 
 
+TEXT, METADATA, TITLE = 'text', 'metadata', 'title'  # how a language was found
+
+
+def book_language(text: str, metadata_language: str | None, title: str) -> tuple[str | None, str | None]:
+    """A book's language and how it was found: from its text, else its metadata, else its title; (None, None)."""
+    if found := detect_language(text):
+        return found, TEXT
+    if found := language_code(metadata_language):
+        return found, METADATA
+    if found := guess_title_language(title):
+        return found, TITLE
+    return None, None
+
+
 def guess_title_language(title: str) -> str | None:
     """A weak guess from a title alone: Romanian letters, or stopwords of only one language."""
     if _ROMANIAN_LETTERS.search(title):

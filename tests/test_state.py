@@ -161,6 +161,40 @@ def test_merging_keeps_both_books_source_ratings(store: LibraryStore) -> None:
     assert store.answered(dune) == {'goodreads', 'googlebooks'}
 
 
+_WITHOUT_LANGUAGES = ''.join(
+    f'ALTER TABLE locations DROP COLUMN {c}; '
+    for c in ('detected_language', 'detected_by', 'confirmed_language', 'confirmed_name')
+)
+
+
+def test_a_version_4_state_file_is_upgraded(tmp_path: Path) -> None:
+    path = tmp_path / 'state.sqlite'
+    with LibraryStore.open(path) as store:
+        store.sync('local', 'd:/b', [file('D:/b/Dune.mobi', 'Dune', 'Herbert')], T0)
+    with sqlite3.connect(path) as db:
+        db.executescript(_WITHOUT_LANGUAGES + 'PRAGMA user_version = 4;')
+    with LibraryStore.open(path) as store:
+        [record] = store.files()
+        assert (record.path, record.detected, record.confirmed, record.confirmed_name) == (
+            'D:/b/Dune.mobi',
+            None,
+            None,
+            None,
+        )
+        store.record_detected_language('local', 'd:/b/dune.mobi', 'ro', 'text')
+        store.confirm_language('local', 'd:/b/dune.mobi', 'en')
+        store.move_location('local', 'd:/b/dune.mobi', 'd:/b/herbert - dune [en].mobi', 'D:/b/Herbert - Dune [en].mobi')
+        [moved] = store.files('local', 'd:/b')
+        assert (moved.path, moved.detected, moved.detected_by, moved.confirmed) == (
+            'D:/b/Herbert - Dune [en].mobi',
+            'ro',
+            'text',
+            'en',
+        )
+        store.record_detected_language('local', 'd:/b/herbert - dune [en].mobi', None, 'text')
+        assert (store.files()[0].detected, store.files()[0].detected_by) == ('', None)
+
+
 def test_a_version_2_state_file_is_upgraded(tmp_path: Path) -> None:
     path = tmp_path / 'state.sqlite'
     with LibraryStore.open(path) as store:
@@ -169,7 +203,8 @@ def test_a_version_2_state_file_is_upgraded(tmp_path: Path) -> None:
     with sqlite3.connect(path) as db:  # turn it back into a version 2 file with a scraped rating
         db.executescript(
             'DROP TABLE ratings; DROP TABLE tags; ALTER TABLE books DROP COLUMN rating_source; '
-            "UPDATE books SET rating = 0, ratings_count = 0, rating_extracted = '2026-12-10T12:00:00+00:00'; "
+            + _WITHOUT_LANGUAGES
+            + "UPDATE books SET rating = 0, ratings_count = 0, rating_extracted = '2026-12-10T12:00:00+00:00'; "
             'PRAGMA user_version = 2;'
         )
     with LibraryStore.open(path) as store:
@@ -187,7 +222,7 @@ def test_a_version_3_state_file_is_upgraded(tmp_path: Path) -> None:
         store.record_source_rating(dune, 'openlibrary', 4.1, 300, T0)
         rate_as(store, dune, 4.27, 1000)
     with sqlite3.connect(path) as db:  # a version 3 file: no tags yet
-        db.executescript('DROP TABLE tags; PRAGMA user_version = 3;')
+        db.executescript('DROP TABLE tags; ' + _WITHOUT_LANGUAGES + 'PRAGMA user_version = 3;')
     with LibraryStore.open(path) as store:
         assert [(r.rating, r.rating_source) for r in store.rated()] == [(4.27, 'goodreads')]  # the rating is kept
         pending = store.pending(['openlibrary', 'goodreads'])
