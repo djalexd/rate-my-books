@@ -9,18 +9,23 @@ rate-my-books taste                                       # best fits for your o
 rate-my-books next                                        # builds on what you read recently
 rate-my-books add --title ... --author ... --rating 4     # record a finished book
 rate-my-books import --path /books/Read --dry-run         # read-list notes from a Dropbox folder
+rate-my-books normalize --local-path ~/Books             # rename to "Author - Title [en].mobi" (--apply to do it)
 """
 
 import argparse
+import io
 import sys
 from collections import Counter
 from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 
+from rate_my_books import goodreads
 from rate_my_books.genres import DEFAULT_MAP_PATH, GenreMap, load_genre_map
 from rate_my_books.importer import import_books, list_books
+from rate_my_books.language import language_code
 from rate_my_books.model import Mode, Params, Pick
+from rate_my_books.naming import Rename, apply_renames, plan_renames
 from rate_my_books.rating import load_ratings, rate_library, save_ratings
 from rate_my_books.readlist import add_entry
 from rate_my_books.service import recommend_books
@@ -48,6 +53,13 @@ def _sources(raw: str) -> tuple[str, ...]:
     if unknown or not names:
         raise argparse.ArgumentTypeError(f'choose from {", ".join(ALL_STEPS)}')
     return names
+
+
+def _language(raw: str) -> str:
+    code = language_code(raw)
+    if code is None:
+        raise argparse.ArgumentTypeError('a language code such as en or ro')
+    return code
 
 
 _GENRE_MAP_HELP = f'extra genre patterns, {{"genre": ["pattern", ...]}} (default: {DEFAULT_MAP_PATH} if present)'
@@ -128,7 +140,53 @@ def _build_parser() -> argparse.ArgumentParser:
     imp.add_argument('--path', required=True, help='Dropbox folder with the books you read')
     imp.add_argument('--readlist-dir')
     imp.add_argument('--dry-run', action='store_true', help='print what would be written, write nothing')
+
+    norm = sub.add_parser(
+        'normalize',
+        help='rename the book files of a local folder to "Author - Title [lang].ext" (prints the plan unless --apply)',
+    )
+    norm.add_argument('--local-path', type=Path, required=True, help='local folder with the books')
+    norm.add_argument('--apply', action='store_true', help='rename the files (default: only print what would change)')
+    norm.add_argument(
+        '--default-language',
+        type=_language,
+        help='language for books whose language cannot be told from their text, metadata or title',
+    )
+    norm.add_argument(
+        '--lookup',
+        action='store_true',
+        help='correct misspelled titles from Goodreads (one or two requests per book not yet normalized)',
+    )
     return parser
+
+
+def _normalize(folder: Path, apply: bool, default_language: str | None, lookup: bool) -> int:
+    if not folder.is_dir():
+        print(f'Local folder does not exist: {folder}', file=sys.stderr)
+        return 1
+    renames: list[Rename] = []
+    for rename in plan_renames(folder, default_language=default_language, search=goodreads.search if lookup else None):
+        renames.append(rename)
+        notes = f'  ({"; ".join(rename.notes)})' if rename.notes else ''
+        if rename.target is None:
+            print(f'!  {rename.source.name}{notes}')
+        elif rename.changes:
+            print(f'   {rename.source.name}\n-> {rename.target.name}{notes}')
+    changing = [r for r in renames if r.changes]
+    skipped = sum(r.target is None for r in renames)
+    print(
+        f'{len(changing)} to rename, {len(renames) - len(changing) - skipped} already named so, '
+        f'{skipped} left alone (! lines)'
+    )
+    if not apply:
+        if changing:
+            print('Nothing renamed: pass --apply to rename')
+        return 0
+    failed = apply_renames(changing)
+    for rename, why in failed:
+        print(f'Could not rename {rename.source.name}: {why}', file=sys.stderr)
+    print(f'Renamed {len(changing) - len(failed)} files')
+    return 1 if failed else 0
 
 
 def _print_genres(state: Path, genre_map: GenreMap, top: int) -> int:
@@ -165,6 +223,9 @@ def _readlist_dir(raw: str | None) -> Path | None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors='replace')  # titles with accents on a console that cannot show them
     args = _build_parser().parse_args(argv)
     try:
         return _run(args, Settings.load(args.env_file))
@@ -209,6 +270,9 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
             line = f'{i:3d}. {entry.score:.2f}  {book.name}  ({book.rating:.2f} from {book.ratings_count}{source})'
             print(line + genres)
         return 0
+
+    if args.command == 'normalize':
+        return _normalize(args.local_path.expanduser(), args.apply, args.default_language, args.lookup)
 
     if args.command == 'genres':
         try:

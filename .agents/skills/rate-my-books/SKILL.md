@@ -17,6 +17,7 @@ Run everything with `uv run rate-my-books <command>` from the repo root. If the 
 | `next` | Recommend based on recent reads (older reads decay, prefers adjacent books) | `READLIST_DIR`, `ratings.json` |
 | `add --title ...` | Record a finished book as a note in the read-list | `READLIST_DIR` |
 | `import --path <dropbox_path>` | Write read-list notes for the books in a Dropbox folder (`--dry-run` first) | `ACCESS_TOKEN`, `READLIST_DIR` |
+| `normalize --local-path <dir>` | Print how the book files would be renamed to `Author - Title [lang].ext`; `--apply` renames, `--lookup` fixes misspelled titles from Goodreads | a local folder; network only with `--lookup` |
 
 ## Flow
 `rate` (once, or when the library changes) → `view` / `taste` / `next`. `ratings.json` is generated and not
@@ -26,6 +27,8 @@ committed, so if it is missing run `rate` first.
 - `rate`, `add` and `import` have side effects (Dropbox, Goodreads, Open Library and Google Books requests; new
   notes in the user's vault). Confirm before running them (`import --dry-run` first), and never ask for or print
   `ACCESS_TOKEN` or `GOOGLE_BOOKS_API_KEY`.
+- `normalize` without `--apply` only prints; `--apply` renames the user's files and `--lookup` calls Goodreads, so
+  confirm both. Show the user the printed plan before applying.
 - Settings come from the environment or `.env` (`--env-file PATH` goes before the command). Never read `.env` or print
   values resolved from 1Password (`op://`); an `op` error is the user's to fix (sign in, install the CLI).
 - If `READLIST_DIR` is unset, ask the user for the path; do not guess.
