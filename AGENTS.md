@@ -7,6 +7,7 @@ Obsidian read-list. See `README.md` for usage.
 - `src/rate_my_books/`: the Python package; `cli.py` is the single `rate-my-books` entry point.
   `rate` ingestion: `steps.py` (one plain function per source), `pipeline.py` (runs the declared steps: saving,
   resume, failures, merges), `state.py` (SQLite), `genres.py` (raw tags -> genres, kept by hand).
+  File names and languages: `naming.py` (`normalize`), `language.py` (detection), `consistency.py` (`check`).
 - `tests/`: pytest tests.
 - `indexing/`: separate Kotlin (Gradle) module that indexes books into Elasticsearch. Do not touch it unless asked.
 

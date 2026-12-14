@@ -45,13 +45,20 @@ def ranked(
     prior_weight: float = PRIOR_WEIGHT,
     prior_mean: float | None = None,
     genre: str | None = None,
+    language: str | None = None,
 ) -> list[Ranked]:
-    """Books with a rating (and the genre, when given), best Bayesian average first.
+    """Books with a rating (and the genre and a file in the language, when given), best Bayesian average first.
 
     `prior_mean` defaults to the mean of the whole library, also when filtering by genre, so scores do not change
     with the filter.
     """
     mean = library_mean(books) if prior_mean is None else prior_mean
-    chosen = [b for b in books if b.rating > 0 and (genre is None or has_genre(b, genre))]
+    chosen = [
+        b
+        for b in books
+        if b.rating > 0
+        and (genre is None or has_genre(b, genre))
+        and (language is None or language.strip().lower() in b.languages)
+    ]
     scored = [Ranked(b, bayesian_rating(b, mean, prior_weight)) for b in chosen]
     return sorted(scored, key=lambda r: r.score, reverse=True)

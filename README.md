@@ -39,6 +39,7 @@ The file is generated and not committed, so run this before `view`, `taste` or `
 toward the library's mean by `--prior-weight` (default 100) virtual ratings, so 4.8 from 12 people does not beat
 4.3 from 50,000, while the number of ratings stops mattering once it is large. The score stays on the 0-5 scale.
 Each line ends with the book's genres; `view --genre adventure` shows one genre (a part of the name is enough).
+The languages of the book's files follow its name (`{en, ro}`); `view --language ro` shows the books you have in one.
 
 State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organized around *books* rather than files:
 
@@ -67,6 +68,10 @@ State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organiz
   the most common tags that map to nothing yet. Add patterns to `genres.py`, or to a `genre-map.json` next to where
   you run it (`{"classics": ["romanian literature"], "cooking": ["cookery"]}`, extra patterns per genre, a new name
   adds a genre).
+- **Languages.** A language belongs to a file, not a book: the same book can be there in English and in Romanian
+  (they are one book once Open Library finds them to be one work). The language of each local file is detected once
+  from its text (else its metadata, else its title) and kept with the file. A file's language is the one you
+  confirmed with `check`, else the `[xx]` tag in its name, else the detected one.
 - **Steps.** Each source is a small step function (`steps.py`) that takes a book and returns a rating, raw tags and
   an Open Library work id; `pipeline.py` runs the declared steps for every book and owns saving, resuming, failures
   and merging, so a step can be tested on its own.
@@ -99,8 +104,25 @@ Renames the book files of a local folder (a Dropbox-synced one renames them in D
 
 The language tag marks the new order, so `rate` and `import` read `Author - Title [xx]` author first and every
 other name title first. Files already named this way are not read again, a name another file has is never taken,
-and `rate` matches the renamed files to the books it already rated. Notes in the read-list keep their old
-`dropbox_path`.
+and `rate` matches the renamed files to the books it already rated (with `--state`, default the state file, the
+renamed files keep their detected and confirmed languages). Notes in the read-list keep their old `dropbox_path`.
+
+### check names and languages
+```
+uv run rate-my-books check --local-path ~/Books            # asks what to do about each problem
+uv run rate-my-books check --local-path ~/Books --report   # only lists them (exits 1 when there are any)
+```
+Syncs the folder into the state like `rate` (no network), detects the languages not detected yet, then looks for two
+problems per file:
+
+- **language**: the `[xx]` in the name is not the language detected for the file (or one you confirmed before).
+  Answer `1` to keep the name (the tag is right; this is remembered and wins over detection) or `2` to rename the
+  file to the detected language.
+- **name**: the file is not named as `normalize` would name it. Answer `1` to rename it, or `2` to keep the
+  current name (remembered, so it is not reported again).
+
+`s` skips a problem, `q` stops. A `*` after the answer (`1*`) gives the same answer to every later problem of that
+kind. Renames never overwrite a file, and the state follows them.
 
 ## 2. keep a read-list
 One markdown note per book, anywhere under an Obsidian directory. A note is a book when its frontmatter has a `title`:

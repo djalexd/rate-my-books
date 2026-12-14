@@ -10,6 +10,7 @@ rate-my-books next                                        # builds on what you r
 rate-my-books add --title ... --author ... --rating 4     # record a finished book
 rate-my-books import --path /books/Read --dry-run         # read-list notes from a Dropbox folder
 rate-my-books normalize --local-path ~/Books             # rename to "Author - Title [en].mobi" (--apply to do it)
+rate-my-books check --local-path ~/Books                 # file names, languages and state agree? fix them
 """
 
 import argparse
@@ -17,16 +18,25 @@ import io
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from rate_my_books import goodreads
+from rate_my_books.consistency import QUIT, SKIP, Issue, check_files
 from rate_my_books.genres import DEFAULT_MAP_PATH, GenreMap, load_genre_map
 from rate_my_books.importer import import_books, list_books
 from rate_my_books.language import language_code
 from rate_my_books.model import Mode, Params, Pick
 from rate_my_books.naming import Rename, apply_renames, plan_renames
-from rate_my_books.rating import load_ratings, rate_library, save_ratings
+from rate_my_books.rating import (
+    LOCAL,
+    load_ratings,
+    local_folder_key,
+    local_key,
+    rate_library,
+    save_ratings,
+    sync_local,
+)
 from rate_my_books.readlist import add_entry
 from rate_my_books.service import recommend_books
 from rate_my_books.settings import Settings, SettingsError
@@ -106,6 +116,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f'how many ratings a book needs before its own rating outweighs the library mean (default {PRIOR_WEIGHT})',
     )
     view.add_argument('--genre', help="only books of this genre (a part is enough: 'science' finds science fiction)")
+    view.add_argument('--language', help='only books with a file in this language (en, ro, ...)')
 
     genres = sub.add_parser('genres', help='books per genre, and the most common tags that map to no genre')
     genres.add_argument('--state', type=Path, default=DEFAULT_STATE_PATH, help='the state file `rate` writes')
@@ -157,10 +168,21 @@ def _build_parser() -> argparse.ArgumentParser:
         action='store_true',
         help='correct misspelled titles from Goodreads (one or two requests per book not yet normalized)',
     )
+    norm.add_argument(
+        '--state', type=Path, default=DEFAULT_STATE_PATH, help='the state file `rate` writes; follows the renames'
+    )
+
+    check = sub.add_parser(
+        'check',
+        help='check that file names, their [xx] languages and the state agree, and fix what you confirm',
+    )
+    check.add_argument('--local-path', type=Path, required=True, help='local folder with the books')
+    check.add_argument('--state', type=Path, default=DEFAULT_STATE_PATH, help='the state file `rate` writes')
+    check.add_argument('--report', action='store_true', help='only list the problems, ask nothing')
     return parser
 
 
-def _normalize(folder: Path, apply: bool, default_language: str | None, lookup: bool) -> int:
+def _normalize(folder: Path, apply: bool, default_language: str | None, lookup: bool, state: Path) -> int:
     if not folder.is_dir():
         print(f'Local folder does not exist: {folder}', file=sys.stderr)
         return 1
@@ -186,7 +208,56 @@ def _normalize(folder: Path, apply: bool, default_language: str | None, lookup: 
     for rename, why in failed:
         print(f'Could not rename {rename.source.name}: {why}', file=sys.stderr)
     print(f'Renamed {len(changing) - len(failed)} files')
+    if state.is_file():  # keep each file's book, language and answers under its new name
+        not_renamed = {r.source for r, _ in failed}
+        with LibraryStore.open(state) as store:
+            for rename in changing:
+                if rename.target is not None and rename.source not in not_renamed:
+                    old_key, _ = local_key(rename.source)
+                    store.move_location(LOCAL, old_key, *local_key(rename.target))
     return 1 if failed else 0
+
+
+def _print_issue(issue: Issue) -> None:
+    print(f'\n{issue.record.path}\n  {issue.kind}: {issue.problem}')
+
+
+def _ask(issue: Issue) -> str:
+    for choice in issue.choices:
+        print(f'    {choice.key}) {choice.label}')
+    print(f'    {SKIP}) skip   {QUIT}) quit   (add * to answer the same for every later {issue.kind} problem: 1*)')
+    keys = {c.key for c in issue.choices} | {SKIP}
+    while True:
+        try:
+            answer = input('  > ').strip().lower()
+        except EOFError:
+            return QUIT
+        if answer == QUIT or answer.rstrip('*') in keys:
+            return answer
+
+
+def _check(folder: Path, state: Path, report_only: bool) -> int:
+    if not folder.is_dir():
+        print(f'Local folder does not exist: {folder}', file=sys.stderr)
+        return 1
+    interactive = not report_only and sys.stdin.isatty()
+    with LibraryStore.open(state) as store:
+        sync_local(store, folder, datetime.now(UTC))
+        summary = check_files(
+            store,
+            store.files(LOCAL, local_folder_key(folder)),
+            report=_print_issue,
+            ask=_ask if interactive else None,
+            on_error=lambda issue, why: print(f'  could not do it: {why}', file=sys.stderr),
+        )
+    print(
+        f'\n{summary.problems} problems, {summary.fixed} fixed, {summary.skipped} skipped, {summary.failed} failed'
+        + (' (stopped)' if summary.stopped else '')
+    )
+    if not interactive and summary.problems:
+        print('Run it in a terminal without --report to fix them')
+        return 1
+    return 0
 
 
 def _print_genres(state: Path, genre_map: GenreMap, top: int) -> int:
@@ -263,16 +334,28 @@ def _run(args: argparse.Namespace, settings: Settings) -> int:
         return 0
 
     if args.command == 'view':
-        for i, entry in enumerate(ranked(load_ratings(args.ratings), args.prior_weight, genre=args.genre), 1):
+        shown = ranked(load_ratings(args.ratings), args.prior_weight, genre=args.genre, language=args.language)
+        for i, entry in enumerate(shown, 1):
             book = entry.book
             source = f', {book.source}' if book.source else ''
             genres = f'  [{", ".join(book.genres)}]' if book.genres else ''
-            line = f'{i:3d}. {entry.score:.2f}  {book.name}  ({book.rating:.2f} from {book.ratings_count}{source})'
+            languages = f' {{{", ".join(book.languages)}}}' if book.languages else ''
+            line = (
+                f'{i:3d}. {entry.score:.2f}  {book.name}{languages}  '
+                f'({book.rating:.2f} from {book.ratings_count}{source})'
+            )
             print(line + genres)
         return 0
 
     if args.command == 'normalize':
-        return _normalize(args.local_path.expanduser(), args.apply, args.default_language, args.lookup)
+        return _normalize(args.local_path.expanduser(), args.apply, args.default_language, args.lookup, args.state)
+
+    if args.command == 'check':
+        try:
+            return _check(args.local_path.expanduser(), args.state, args.report)
+        except StateError as e:
+            print(e, file=sys.stderr)
+            return 1
 
     if args.command == 'genres':
         try:
