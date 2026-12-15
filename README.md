@@ -68,6 +68,8 @@ State lives in a SQLite file (`--state`, default `.cache/state.sqlite`), organiz
   the most common tags that map to nothing yet. Add patterns to `genres.py`, or to a `genre-map.json` next to where
   you run it (`{"classics": ["romanian literature"], "cooking": ["cookery"]}`, extra patterns per genre, a new name
   adds a genre).
+- **Volumes.** Matching by close title needs the same numbers, Roman ones included (`vol II` is not `vol III`).
+  When names still mislead it, `duplicates` finds it from the text.
 - **Languages.** A language belongs to a file, not a book: the same book can be there in English and in Romanian
   (they are one book once Open Library finds them to be one work). The language of each local file is detected once
   from its text (else its metadata, else its title) and kept with the file. A file's language is the one you
@@ -123,6 +125,26 @@ problems per file:
 
 `s` skips a problem, `q` stops. A `*` after the answer (`1*`) gives the same answer to every later problem of that
 kind. Renames never overwrite a file, and the state follows them.
+
+### compare duplicates
+```
+uv run rate-my-books duplicates --local-path ~/Books            # asks what to keep
+uv run rate-my-books duplicates --local-path ~/Books --report   # only compares
+```
+For every book the state holds more than one file of in one language, reads the files' whole text (MOBI/AZW3
+text records, EPUB documents; not PDF), ignores case, accents and punctuation, and compares the 5-word passages each
+pair shares. Each copy is listed with its size, word count, the program that made it, its date and publisher; each
+pair gets a verdict, with a few passages only one of them has:
+
+- **the same text**, word for word or with small edits (90%+ shared: another proofreading or conversion; the
+  passages show which copy has the OCR errors);
+- **one is part of the other** (cut short, or a collection);
+- **different books** (almost nothing shared): the state matched them by name only, like `Hippias maior` and
+  `Hippias minor`. Answer `1` to split them into separate books (`rate` rates the new ones).
+
+For copies of one text, pick the copy to keep (`a`, `b`, ...): the others are moved to a `duplicates` folder next to
+them (not deleted) and forgotten by the state. A size difference alone says little: the same text converted by
+another program or at another time is another size.
 
 ## 2. keep a read-list
 One markdown note per book, anywhere under an Obsidian directory. A note is a book when its frontmatter has a `title`:
